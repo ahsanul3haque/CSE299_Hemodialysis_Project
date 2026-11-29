@@ -1,10 +1,10 @@
 # ==============================================================================
-# APPLICATION: app.py (Prototype v1)
+# APPLICATION: app_v1.py (Prototype v1)
 # PROJECT: Intradialytic Hypotension (IDH) Clinical Decision Support System
 # STACK: Streamlit + Tuned LightGBM + Constrained Counterfactual Engine
 # ==============================================================================
 # LAUNCH COMMAND:
-#   streamlit run app.py
+#   streamlit run app_v1.py
 # ==============================================================================
 
 import os
