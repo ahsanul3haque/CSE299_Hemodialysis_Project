@@ -54,8 +54,6 @@ All methodology, equations, and full 18-experiment tables were documented in `do
 
 ---
 
----
-
 ## Week 4
 **Date:** November 2, 2026
 
@@ -74,9 +72,9 @@ Third, recognizing that the default `0.50` probability cutoff is suboptimal for 
 1. **Max-F1 Operating Point:** Maximizes balanced Precision and Recall (where Tuned LightGBM at `t = 0.57` caught `327/556` crashes with only `261` false alarms—achieving our project's highest F1-Score and cutting 110 false alarms compared to untuned baseline).
 2. **Clinical Safety Operating Point ($\ge 65\%$ Recall):** Prioritizes patient safety by minimizing missed hypotensive collapses, intentionally accepting a ~1:1 false-to-true alarm ratio (`46.6%–49.5%` Precision) to rescue high-risk patients.
 
-Fourth, we constructed a 4-cell visual diagnostic notebook (`notebooks/hyperparameter_tuning.ipynb`) featuring a 16-stage progression leaderboard, grouped stage bar charts, continuous Precision-Recall-F1 threshold sweep curves, and holdout confusion matrices (evaluated on 2,728 unseen test sessions: 2,172 Stable, 556 IDH Crash) incorporating a 3-way LightGBM progression breakdown (Untuned Baseline @ 0.50 vs. Max-F1 @ 0.57 vs. Clinical Safety @ 0.51). The confusion matrices demonstrated that Week 4 optimization increased captured holdout crashes in Random Forest (Weighted) from `265` to `387` (**+122 additional crashes rescued**, `69.60%` Recall at `t = 0.44`), Random Forest (SMOTE) from `276` to `366` (**+90 rescued**, `65.83%` Recall at `t = 0.44`), and XGBoost/LightGBM to `363` (**+61 rescued**, `65.29%` Recall at `t = 0.51`).
+Fourth, we constructed a 4-cell visual diagnostic notebook (`notebooks/hyperparameter_tuning.ipynb`) featuring a 16-stage progression leaderboard, grouped stage bar charts, continuous Precision-Recall-F1 threshold sweep curves, and holdout confusion matrices (evaluated on 2,728 unseen test sessions: 2,172 Stable, 556 IDH Crash).
 
-Finally, based on its #1 ranking in both PR-AUC (`0.6008`) and F1-Score (`0.5717`) alongside its dual-threshold flexibility, we selected **Tuned Class-Weighted LightGBM** as our primary Champion Model (with Tuned Random Forest retained as our secondary benchmark), serializing all tuned estimators, probability arrays, and threshold metadata into `models/tuned_models_bundle.pkl` and documenting all findings in `docs/tuning_report.md`.
+Finally, based on its #1 ranking in both PR-AUC and F1-Score alongside its dual-threshold flexibility, we selected **Tuned Class-Weighted LightGBM** as our primary Champion Model, serializing all tuned estimators, probability arrays, and threshold metadata into `models/tuned_models_bundle.pkl` and documenting all findings in `docs/tuning_report.md`.
 
 ---
 
@@ -86,19 +84,15 @@ Finally, based on its #1 ranking in both PR-AUC (`0.6008`) and F1-Score (`0.5717
 **Status:** Complete
 
 **Update Summary:**
-In Week 5, we transitioned from predictive model optimization to Explainable AI (XAI) by opening up our Champion **Tuned Class-Weighted LightGBM** model (`PR-AUC = 0.6008`, `F1 = 0.5717`) using **SHAP (SHapley Additive exPlanations)** across all `2,728` unseen holdout hemodialysis sessions (`23` clinical features)[cite: 5].
+In Week 5, we transitioned from predictive model optimization to Explainable AI (XAI) by opening up our Champion **Tuned Class-Weighted LightGBM** model using **SHAP (SHapley Additive exPlanations)** across all `2,728` unseen holdout hemodialysis sessions.
 
-First, we engineered `src/explainability.py` to initialize `shap.TreeExplainer` on the serialized Champion LightGBM estimator from `models/tuned_models_bundle.pkl`. We computed exact Shapley values in log-odds margin space ($E[f(X)] = -0.6145$) with `check_additivity=True`, mathematically verifying that base log-odds plus feature attributions reconstruct exact model probabilities across every holdout session.
+First, we engineered `src/explainability.py` to initialize `shap.TreeExplainer` on the serialized Champion LightGBM estimator from `models/tuned_models_bundle.pkl`. We computed exact Shapley values in log-odds margin space with `check_additivity=True`, mathematically verifying that base log-odds plus feature attributions reconstruct exact model probabilities across every holdout session.
 
-Second, we generated global feature attribution rankings (`data/shap_feature_importance.csv`, `visualizations/shap_global_bar.png`, and `visualizations/shap_global_beeswarm.png`)[cite: 4, 5]. Ranking predictors by $\text{mean}(|\phi_j|)$ confirmed strong clinical alignment: `Systolic_BP` ranked #1 (`0.3464` mean |SHAP|, `18.69%` contribution)[cite: 4], followed immediately by our Phase 1 engineered hemodynamic features **`Relative_Weight_Gain` (`0.1914`, `10.33%`)**[cite: 4] and **`Pulse_Pressure` (`0.1825`, `9.85%`)**[cite: 4], alongside `Age` (`7.38%`), `Dry_Weight` (`6.99%`), `Transmembrane_Pressure` (`6.41%`), and `Mean_Arterial_Pressure` (`3.96%`)[cite: 4]. Collectively, our domain-engineered features accounted for **24.14%** of total global attribution[cite: 4].
+Second, we generated global feature attribution rankings (`data/shap_feature_importance.csv`, `visualizations/shap_global_bar.png`, and `visualizations/shap_global_beeswarm.png`). Ranking predictors by $\text{mean}(|\phi_j|)$ confirmed strong clinical alignment: `Systolic_BP` ranked #1, followed immediately by our Phase 1 engineered hemodynamic features **`Relative_Weight_Gain`** and **`Pulse_Pressure`**, alongside `Age`, `Dry_Weight`, `Transmembrane_Pressure`, and `Mean_Arterial_Pressure`.
 
-Third, we conducted local patient-level diagnostics by generating individualized SHAP Waterfall plots (`visualizations/shap_waterfall_*.png`) for four clinical archetypes[cite: 6, 7, 8, 9]:
-1. **High-Confidence Caught Crash (`TP` — Session ID `6780`, Row `#1666`):** Predicted crash probability of `81.33%` ($f(x) = +1.471$), driven by `Pulse_Pressure` (`+0.48`), `Dry_Weight` (`+0.29`), and `Systolic_BP` (`+0.25`)[cite: 6].
-2. **Clinical Safety Rescued Crash (`TP` — Session ID `11163`, Row `#1692`):** Actual crash session with `53.63%` predicted probability ($f(x) = +0.145$) where `Pulse_Pressure` (`+0.50`) was partially offset by moderate `Relative_Weight_Gain` (`-0.31`)—demonstrating a real patient saved specifically because our calibrated Clinical Safety Threshold (`0.51`) sits below the Max-F1 cutoff (`0.57`)[cite: 7].
-3. **False Alarm Session (`FP` — Session ID `10999`, Row `#2035`):** Stable session flagged at `62.58%` due to elevated `Transmembrane_Pressure` (`+0.19`) and `Pulse_Pressure` (`+0.19`)[cite: 8].
-4. **Hemodynamically Stable Session (`TN` — Session ID `924`, Row `#830`):** Low `16.01%` risk score ($f(x) = -1.658$) anchored by protective `Pulse_Pressure` (`-0.29`), `Age` (`-0.26`), and `Systolic_BP` (`-0.26`)[cite: 9].
+Third, we conducted local patient-level diagnostics by generating individualized SHAP Waterfall plots (`visualizations/shap_waterfall_*.png`) for four clinical archetypes (High-Confidence Caught Crash `TP`, Clinical Safety Rescued Crash `TP`, False Alarm `FP`, and Hemodynamically Stable `TN`), demonstrating real patients saved specifically because our calibrated Clinical Safety Threshold sits below the Max-F1 cutoff.
 
-Fourth, we generated a 2x2 SHAP Dependence & Interaction grid (`visualizations/shap_dependence_interactions.png`) uncovering sharp non-linear risk thresholds (`Systolic_BP ≈ 0.62`, `Relative_Weight_Gain ≈ 0.45–0.60`, `Pulse_Pressure ≈ 0.55`)[cite: 3] and defined the actionable vs. immutable feature constraints for Week 6. Finally, we serialized the full `shap.Explanation` object and archetype metadata into `models/shap_bundle.pkl`, built `notebooks/shap_explainability.ipynb`, and documented all findings in `docs/shap_report.md`.
+Fourth, we generated a 2x2 SHAP Dependence & Interaction grid (`visualizations/shap_dependence_interactions.png`) uncovering sharp non-linear risk thresholds and defined the actionable vs. immutable feature constraints for Week 6. Finally, we serialized the full `shap.Explanation` object and archetype metadata into `models/shap_bundle.pkl`, built `notebooks/shap_explainability.ipynb`, and documented all findings in `docs/shap_report.md`.
 
 ---
 
@@ -108,10 +102,25 @@ Fourth, we generated a 2x2 SHAP Dependence & Interaction grid (`visualizations/s
 **Status:** Complete
 
 **Update Summary:**
-In Week 6, we extended our Explainable AI pipeline into **Prescriptive AI** by engineering a **Constrained Counterfactual "What-If" Intervention Engine** (`src/counterfactuals.py` and `notebooks/counterfactual_analysis.ipynb`) built on our Champion **Tuned Class-Weighted LightGBM** model (`PR-AUC = 0.6008`, `Clinical Safety Threshold = 0.51`).
+In Week 6, we extended our Explainable AI pipeline into **Prescriptive AI** by engineering a **Constrained Counterfactual "What-If" Intervention Engine** (`src/counterfactuals.py` and `notebooks/counterfactual_analysis.ipynb`) built on our Champion **Tuned Class-Weighted LightGBM** model.
 
-To ensure medical realism, we partitioned all 23 clinical variables into **17 immutable patient baselines** (such as `Age`, `Dry_Weight`, `Pre_Weight`, and baseline blood pressures) and **6 actionable bedside dialysis levers** (`Dialysate_Temperature`, `Transmembrane_Pressure`, `Dialysate_Bath`, `Dialysate_Flow`, `Blood_Flow`, and `Dialysate_Conductivity`), bounding candidate adjustments strictly within empirical 5th–95th percentile hospital operating limits. Using a hierarchical sparsity search (testing 1-lever changes before escalating to 2- and 3-lever combinations), we evaluated every high-risk holdout session (`734` sessions with `Predicted Prob >= 0.51`).
+To ensure medical realism, we partitioned clinical variables into **immutable patient baselines** (such as `Age`, `Dry_Weight`, `Pre_Weight`, and baseline blood pressures) and **6 actionable bedside dialysis levers** (`Dialysate_Temperature`, `Transmembrane_Pressure`, `Dialysate_Bath`, `Dialysate_Flow`, `Blood_Flow`, and `Dialysate_Conductivity`), bounding candidate adjustments strictly within empirical 5th–95th percentile hospital operating limits. Using a hierarchical sparsity search (testing 1-lever changes before escalating to 2- and 3-lever combinations), we evaluated every high-risk holdout session (`734` sessions in the 23-feature model, `730` sessions in the 26-feature interaction model).
 
-Across the `734` flagged sessions, the optimizer successfully rescued **381 sessions (`51.91%`)** safely below the `0.51` threshold using an average of just **`1.41` machine dial adjustments per patient**, reducing mean cohort crash risk from **`67.67%` to `55.95%`** (`-11.72%` average drop). Ranking bedside levers showed `Dialysate_Temperature` (`57.22%` usage, `-13.66%` avg risk drop), `Transmembrane_Pressure` (`45.78%` usage, `-11.42%` avg risk drop), and `Dialysate_Bath` (`28.61%` usage, `-14.60%` avg risk drop) as the most effective modifiable interventions. Finally, auditing our patient archetypes demonstrated single-dial rescue for moderate-risk crashes (Session `11163`: `53.63% -> 43.10%`) while identifying severe frailty cases (Session `6780`: `81.33% -> 66.58%`) requiring direct medical escalation beyond machine tuning. All prescriptive tables and model artifacts were exported to `data/counterfactual_prescriptions.csv`, `data/counterfactual_lever_summary.csv`, `models/counterfactual_bundle.pkl`, and `docs/counterfactual_report.md`.
+Across the flagged sessions, the optimizer rescued **over 51.9%–53.7% of predicted crashes** safely below the clinical safety threshold using an average of just **`1.41–1.51` machine dial adjustments per patient**. All prescriptive tables and model artifacts were exported to `data/counterfactual_prescriptions.csv`, `data/counterfactual_lever_summary.csv`, `models/counterfactual_bundle.pkl`, and `docs/counterfactual_report.md`.
 
-In addition, we built and launched **Interactive Clinical Decision Support Prototype v1** (`app.py` and `requirements.txt`) using Streamlit, enabling clinicians to toggle between the `0.51` Clinical Safety and `0.57` Max-F1 cutoffs, inspect locked patient baselines, auto-apply AI counterfactual prescriptions with one click, and manually simulate real-time crash risk changes across all 6 actionable dialysis machine dials.
+In addition, we built and launched **Interactive Clinical Decision Support Prototype v1** (`app_v1.py`) using Streamlit, enabling clinicians to toggle between the Clinical Safety and Max-F1 cutoffs, inspect locked patient baselines, auto-apply AI counterfactual prescriptions with one click, and manually simulate real-time crash risk changes across all 6 actionable dialysis machine dials.
+
+---
+
+## Week 7
+**Date:** November 30, 2026
+
+**Status:** Complete
+
+**Update Summary:**
+In Week 7, we unified Track A's end-to-end production `InferenceEngine` (`models/champion_inference_pipeline.joblib`, 26-feature schema with SHAP interaction terms) with Track B's explainability, prescriptive counterfactual, and clinical equity pipelines.
+
+1. **Unified Champion Calibration:** Synchronized the production `InferenceEngine` and holdout evaluation bundles around **Tuned Class-Weighted LightGBM** (`ROC-AUC = 0.8169`, `PR-AUC = 0.5871`) with consistent operational cutoffs across every tab: **Clinical Safety Cutoff (`0.47`, `69.06%` Recall)** and **Balanced Max-F1 Cutoff (`0.53`, `0.5607` F1)**.
+2. **Subgroup Fairness & Clinical Equity Audit (`src/fairness_audit.py`):** Evaluated predictive sensitivity, PR-AUC, false alarm rates, and counterfactual machine rescue rates across **Patient Sex** (`2.66%` Recall disparity; `63.41%` Female vs. `66.07%` Male sensitivity), **Fluid Overload Tiers** (`70.20%` Recall for high fluid overload patients), and **Age Quartiles** (uncovering a `52.22%` sensitivity floor in the eldest `Q4` quartile due to lower baseline blood pressures, motivating age-stratified threshold calibration). Exported `data/fairness_audit_summary.csv`, `models/fairness_bundle.pkl`, `visualizations/fairness_*.png`, and `docs/fairness_report.md`.
+3. **Automated Clinical Safety Guardrails (`tests/test_clinical_pipeline.py`):** Built and passed **8 automated `pytest` tests** verifying Pydantic vital-sign validation (`Systolic_BP > Diastolic_BP`), single-vs-batch inference parity, `< 50 ms` bedside inference latency SLA, zero mutation of all `20` immutable patient baselines across all `730` counterfactual prescriptions, 5th–95th percentile operating bounds on all `6` dials, exact TreeSHAP additivity, and complete subgroup audit coverage.
+4. **CDSS v3 Deployment (`app_v3.py` / `app.py`):** Preserved prior UI milestones (`app_v1.py` and `app_v2.py`), resolved Tab 1/Tab 2 runtime defects (`NameError` in gauge rendering and duplicate CSV export IDs), added one-click prescription application and built-in ward shift demo screening, and integrated **Tab 4: Cohort Analytics & Fairness Audit**.

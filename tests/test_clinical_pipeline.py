@@ -1,0 +1,189 @@
+# ==============================================================================
+# TEST SUITE: tests/test_clinical_pipeline.py
+# OBJECTIVE: Automated verification of clinical input guardrails, counterfactual
+#            immutability/plausibility constraints, SHAP additivity, fairness
+#            coverage, and real-time bedside inference latency.
+# RUN COMMAND:
+#   pytest -v
+# ==============================================================================
+
+from src.models.inference import InferenceEngine, PatientSessionInput
+import sys
+import time
+from pathlib import Path
+import joblib
+import numpy as np
+import pytest
+from pydantic import ValidationError
+
+PROJECT_ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(PROJECT_ROOT))
+
+
+@pytest.fixture(scope="module")
+def valid_patient_payload():
+    """Returns a physiologically valid pre-dialysis session dictionary."""
+    return {
+        "Sex": 1,
+        "Age": 68.0,
+        "Dialyzer": 1.0,
+        "Dialysate_Bath": 2.0,
+        "Dry_Weight": 70.0,
+        "Pre_Weight": 72.5,
+        "Weight_Gain": 2.5,
+        "Dialysate_Temperature": 36.5,
+        "Blood_Flow": 350.0,
+        "Dialysate_Flow": 500.0,
+        "Dialysate_Conductivity": 14.0,
+        "Arterial_Pressure": -150.0,
+        "Venous_Pressure": 140.0,
+        "Transmembrane_Pressure": 120.0,
+        "Systolic_BP": 118.0,
+        "Diastolic_BP": 68.0,
+        "Pulse": 82.0,
+        "Patient_Temperature": 36.6,
+    }
+
+
+@pytest.fixture(scope="module")
+def loaded_artifacts():
+    """Loads all serialized production and analytical bundles once per test run."""
+    engine = InferenceEngine(
+        PROJECT_ROOT / "models/champion_inference_pipeline.joblib")
+    tuned = joblib.load(PROJECT_ROOT / "models/tuned_models_bundle.pkl")
+    shap_b = joblib.load(PROJECT_ROOT / "models/shap_bundle.pkl")
+    cf_b = joblib.load(PROJECT_ROOT / "models/counterfactual_bundle.pkl")
+    fair_b = joblib.load(PROJECT_ROOT / "models/fairness_bundle.pkl")
+    return engine, tuned, shap_b, cf_b, fair_b
+
+
+# ==============================================================================
+# 1. PYDANTIC PHYSIOLOGICAL GUARDRAIL & INFERENCE ENGINE TESTS
+# ==============================================================================
+def test_pydantic_rejects_impossible_blood_pressure(valid_patient_payload):
+    """Systolic BP must strictly exceed Diastolic BP; inverted values must raise ValidationError."""
+    bad_payload = {**valid_patient_payload,
+                   "Systolic_BP": 75.0, "Diastolic_BP": 85.0}
+    with pytest.raises(ValidationError, match="Systolic_BP must be strictly greater than Diastolic_BP"):
+        PatientSessionInput(**bad_payload)
+
+
+def test_pydantic_rejects_out_of_bounds_vitals(valid_patient_payload):
+    """Out-of-range dialysate temperature or pediatric/impossible age must be blocked."""
+    bad_temp = {**valid_patient_payload, "Dialysate_Temperature": 42.5}
+    with pytest.raises(ValidationError):
+        PatientSessionInput(**bad_temp)
+
+    bad_age = {**valid_patient_payload, "Age": 12.0}
+    with pytest.raises(ValidationError):
+        PatientSessionInput(**bad_age)
+
+
+def test_inference_engine_single_and_batch_consistency(loaded_artifacts, valid_patient_payload):
+    """Single-patient and batch inference must return identical probabilities and valid risk tiers."""
+    engine, _, _, _, _ = loaded_artifacts
+    single_res = engine.predict_single(valid_patient_payload)
+    batch_res = engine.predict_batch(
+        [valid_patient_payload, valid_patient_payload])
+
+    assert 0.0 <= single_res.crash_probability <= 1.0
+    assert single_res.risk_tier in {
+        "Low Risk",
+        "Moderate Risk (Clinical Safety Alert)",
+        "High Risk",
+    }
+    assert len(batch_res) == 2
+    assert np.isclose(single_res.crash_probability,
+                      batch_res[0].crash_probability, atol=1e-6)
+
+
+def test_inference_latency_sla(loaded_artifacts, valid_patient_payload):
+    """Single bedside inference must execute well under the 50 ms real-time clinical SLA."""
+    engine, _, _, _, _ = loaded_artifacts
+    engine.predict_single(valid_patient_payload)  # Warm-up
+
+    start = time.perf_counter()
+    for _ in range(20):
+        engine.predict_single(valid_patient_payload)
+    avg_ms = ((time.perf_counter() - start) / 20.0) * 1000.0
+
+    assert avg_ms < 50.0, f"Single-patient latency too high: {avg_ms:.2f} ms"
+
+
+# ==============================================================================
+# 2. COUNTERFACTUAL SAFETY, IMMUTABILITY & PLAUSIBILITY TESTS
+# ==============================================================================
+def test_counterfactual_immutable_features_never_change(loaded_artifacts):
+    """All immutable patient baselines must remain 100% unchanged across every prescription."""
+    _, tuned, _, cf_b, _ = loaded_artifacts
+    X_test = tuned["X_test"]
+    levers = cf_b["actionable_levers"]
+    immutable_cols = cf_b["immutable_features"]
+    cf_rows_dict = cf_b["cf_rows_dict"]
+
+    assert len(levers) == 6
+    assert len(immutable_cols) == X_test.shape[1] - len(levers)
+    assert len(cf_rows_dict) == len(cf_b["cf_df"]) and len(cf_rows_dict) > 0
+
+    for pos_idx, cf_series in cf_rows_dict.items():
+        orig_series = X_test.iloc[pos_idx]
+        diffs = np.abs(
+            orig_series[immutable_cols].values - cf_series[immutable_cols].values)
+        assert np.max(
+            diffs) < 1e-6, f"Immutable feature mutated in holdout row #{pos_idx}"
+
+
+def test_counterfactual_levers_within_hospital_bounds(loaded_artifacts):
+    """Every modified dialysis machine setting must lie strictly inside empirical operating bounds."""
+    _, tuned, _, cf_b, _ = loaded_artifacts
+    X_test = tuned["X_test"]
+    levers = cf_b["actionable_levers"]
+    lever_grids = cf_b["lever_grids"]
+    cf_rows_dict = cf_b["cf_rows_dict"]
+
+    bounds = {
+        lev: (float(np.min(lever_grids[lev])), float(np.max(lever_grids[lev])))
+        for lev in levers
+    }
+
+    for pos_idx, cf_series in cf_rows_dict.items():
+        orig_series = X_test.iloc[pos_idx]
+        for lev in levers:
+            orig_val = float(orig_series[lev])
+            new_val = float(cf_series[lev])
+            if not np.isclose(orig_val, new_val, atol=1e-4):
+                lo, hi = bounds[lev]
+                assert (lo - 1e-4) <= new_val <= (hi + 1e-4), (
+                    f"Modified lever '{lev}' value {new_val:.4f} outside safe hospital range "
+                    f"[{lo:.4f}, {hi:.4f}] for row #{pos_idx}"
+                )
+
+
+# ==============================================================================
+# 3. SHAP EXPLAINABILITY ADDITIVITY & FAIRNESS AUDIT COVERAGE TESTS
+# ==============================================================================
+def test_shap_mathematical_additivity(loaded_artifacts):
+    """Base log-odds plus exact TreeSHAP values must match raw LightGBM margin output."""
+    _, tuned, shap_b, _, _ = loaded_artifacts
+    X_test = tuned["X_test"]
+    model = tuned["models"]["LightGBM (Weighted)"]["best_estimator"]
+    shap_exp = shap_b["shap_explanation"]
+    base_val = float(shap_b["expected_value"])
+
+    raw_margins = model.predict(X_test, raw_score=True)
+    reconstructed = base_val + shap_exp.values.sum(axis=1)
+
+    max_err = float(np.max(np.abs(raw_margins - reconstructed)))
+    assert max_err < 1e-5, f"SHAP additivity error exceeded tolerance: {max_err}"
+
+
+def test_fairness_audit_covers_all_holdout_sessions(loaded_artifacts):
+    """Each audit dimension in fairness_bundle.pkl must account for all 2,728 holdout sessions."""
+    _, tuned, _, _, fair_b = loaded_artifacts
+    total_holdout = len(tuned["X_test"])
+    audit_df = fair_b["audit_df"]
+
+    for dim, grp in audit_df.groupby("Audit_Dimension"):
+        assert int(grp["Sessions"].sum()) == total_holdout, (
+            f"Fairness dimension '{dim}' summed to {grp['Sessions'].sum()} != {total_holdout}"
+        )

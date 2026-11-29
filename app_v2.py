@@ -2,7 +2,7 @@
 # APPLICATION: app.py (CDSS v2 — Unified Inference Engine + Counterfactuals)
 # PROJECT: Intradialytic Hypotension (IDH) Clinical Decision Support System
 # LAUNCH COMMAND:
-#   streamlit run app.py
+#   streamlit run app_v2.py
 # ==============================================================================
 
 import os
