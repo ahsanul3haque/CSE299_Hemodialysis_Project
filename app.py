@@ -1,5 +1,6 @@
 # ==============================================================================
-# APPLICATION: app_v3.py (CDSS v3 — Unified Inference, XAI, Counterfactuals & Fairness)
+# APPLICATION: app.py (CDSS v4 — Full-Quartile Age Equity, 2D Risk Contours,
+#              4-Hr BP Trajectory, Interactive Threshold Simulator & Ward Rx)
 # PROJECT: Intradialytic Hypotension (IDH) Clinical Decision Support System
 # LAUNCH COMMAND:
 #   streamlit run app.py
@@ -15,6 +16,7 @@ import plotly.graph_objects as go
 import shap
 import streamlit as st
 from pydantic import ValidationError
+from sklearn.metrics import confusion_matrix, recall_score, precision_score, f1_score
 
 from src.models.inference import InferenceEngine
 
@@ -24,7 +26,7 @@ warnings.filterwarnings("ignore")
 # PAGE CONFIGURATION & CLINICAL DESIGN SYSTEM
 # ==============================================================================
 st.set_page_config(
-    page_title="IDH Clinical Decision Support System",
+    page_title="IDH Clinical Decision Support System v4",
     page_icon="🩺",
     layout="wide",
     initial_sidebar_state="expanded",
@@ -33,7 +35,6 @@ st.set_page_config(
 st.markdown(
     """
     <style>
-    /* Ensure top banner clears Streamlit's fixed top bar cleanly */
     .block-container {
         padding-top: 3.4rem;
         padding-bottom: 2rem;
@@ -41,7 +42,7 @@ st.markdown(
     .hero-header {
         padding: 16px 22px;
         border-radius: 10px;
-        background: linear-gradient(90deg, rgba(37, 99, 235, 0.10) 0%, rgba(16, 185, 129, 0.08) 100%);
+        background: linear-gradient(90deg, rgba(37, 99, 235, 0.11) 0%, rgba(16, 185, 129, 0.09) 100%);
         border: 1px solid rgba(148, 163, 184, 0.28);
         margin-bottom: 14px;
     }
@@ -53,7 +54,7 @@ st.markdown(
     }
     .hero-sub {
         font-size: 0.90rem;
-        opacity: 0.84;
+        opacity: 0.85;
         margin-top: 4px;
         margin-bottom: 0;
     }
@@ -117,19 +118,21 @@ def load_clinical_artifacts():
         "models/shap_bundle.pkl",
         "models/counterfactual_bundle.pkl",
         "models/fairness_bundle.pkl",
+        "models/calibration_bundle.pkl",
     ]
     missing = [f for f in required_files if not os.path.exists(f)]
     if missing:
         raise FileNotFoundError(
             f"Missing required model artifacts: {missing}. "
-            "Ensure tune_models.py, explainability.py, counterfactuals.py, and fairness_audit.py have been run."
+            "Ensure all pipeline modules (including src/calibration_audit.py) have been run."
         )
 
     tuned_bundle = joblib.load("models/tuned_models_bundle.pkl")
     shap_bundle = joblib.load("models/shap_bundle.pkl")
     cf_bundle = joblib.load("models/counterfactual_bundle.pkl")
     fairness_bundle = joblib.load("models/fairness_bundle.pkl")
-    return tuned_bundle, shap_bundle, cf_bundle, fairness_bundle
+    calibration_bundle = joblib.load("models/calibration_bundle.pkl")
+    return tuned_bundle, shap_bundle, cf_bundle, fairness_bundle, calibration_bundle
 
 
 @st.cache_resource
@@ -140,20 +143,30 @@ def load_shap_explainer(_engine):
 
 try:
     engine = load_inference_engine()
-    tuned_bundle, shap_bundle, cf_bundle, fairness_bundle = load_clinical_artifacts()
+    tuned_bundle, shap_bundle, cf_bundle, fairness_bundle, calibration_bundle = load_clinical_artifacts()
 except Exception as exc:
-    st.error(f"Failed to initialize CDSS backend: {exc}")
+    st.error(f"Failed to initialize CDSS v4 backend: {exc}")
     st.stop()
 
-# Unpack unified Champion model, holdout cohort, and synced cutoffs (0.47 & 0.53)
+# Unpack unified Champion model, holdout cohort, and full-quartile calibrated cutoffs
 X_test = tuned_bundle["X_test"]
 y_test = tuned_bundle["y_test"]
 champ_data = tuned_bundle["models"]["LightGBM (Weighted)"]
 champion_model = champ_data["best_estimator"]
 y_prob_test = champ_data["y_prob_test"]
 
-clinical_thresh = float(engine.clinical_threshold)  # 0.47 (Clinical Safety)
-max_f1_thresh = float(engine.max_f1_threshold)      # 0.53 (Balanced Max-F1)
+base_clinical_thresh = float(
+    engine.clinical_threshold)                            # 0.47
+young_clinical_thresh = float(
+    calibration_bundle["young_clinical_threshold"])      # 0.40
+elderly_clinical_thresh = float(
+    calibration_bundle["elderly_clinical_threshold"])  # 0.39
+young_age_cutoff = float(
+    calibration_bundle["young_raw_age_cutoff"])               # 55.0
+elderly_age_cutoff = float(
+    calibration_bundle["elderly_raw_age_cutoff"])           # 75.0
+# 0.53
+max_f1_thresh = float(engine.max_f1_threshold)
 
 archetypes = shap_bundle["archetypes"]
 importance_df = shap_bundle["importance_df"]
@@ -168,12 +181,37 @@ cf_rows_dict = cf_bundle["cf_rows_dict"]
 audit_df = fairness_bundle["audit_df"]
 disparity_df = fairness_bundle["disparity_df"]
 
+brier_score = float(calibration_bundle["brier_score"])
+ece_score = float(calibration_bundle["ece"])
+rel_df = calibration_bundle["reliability_df"]
+ci_df = calibration_bundle["bootstrap_ci_df"]
+age_mit_df = calibration_bundle["age_mitigation_df"]
+age_disp_before = float(calibration_bundle["age_recall_disparity_before"])
+age_disp_after = float(calibration_bundle["age_recall_disparity_after"])
+
 feature_names = list(X_test.columns)
 PLOTLY_CFG = {"displayModeBar": False}
 
+SUBGROUP_ORDER = {
+    "Patient Sex": ["Female (2)", "Male (1)"],
+    "Age Cohort": ["Q1 (Youngest)", "Q2 (Lower-Mid)", "Q3 (Upper-Mid)", "Q4 (Eldest)"],
+    "Fluid Overload Tier": ["Low Fluid Gain", "Moderate Fluid Gain", "High Fluid Overload"],
+}
+
+
+def get_effective_safety_cutoff(age_years: float, age_equity_enabled: bool) -> tuple[float, str]:
+    """Returns calibrated safety cutoff and label for the patient's age stratum."""
+    if not age_equity_enabled:
+        return base_clinical_thresh, f"Standard ({base_clinical_thresh:.2f})"
+    if float(age_years) <= young_age_cutoff:
+        return young_clinical_thresh, f"Q1 Young ({young_clinical_thresh:.2f})"
+    if float(age_years) >= elderly_age_cutoff:
+        return elderly_clinical_thresh, f"Q4 Elderly ({elderly_clinical_thresh:.2f})"
+    return base_clinical_thresh, f"Standard ({base_clinical_thresh:.2f})"
+
 
 # ==============================================================================
-# LIVE TREESHAP, PLOTLY CHARTS & CLINICAL HANDOFF HELPERS
+# LIVE TREESHAP, 2D CONTOUR, 4-HR BP TRAJECTORY & HANDOFF HELPERS
 # ==============================================================================
 def explain_patient_live(_engine, explainer, raw_patient_dict: dict, top_n: int = 8) -> pd.DataFrame:
     raw_df = pd.DataFrame([raw_patient_dict])[_engine.expected_features]
@@ -205,7 +243,6 @@ def explain_patient_live(_engine, explainer, raw_patient_dict: dict, top_n: int 
 
 
 def build_risk_gauge_plotly(prob: float, clin_t: float, f1_t: float) -> go.Figure:
-    """Clean, responsive Plotly risk bar with non-overlapping threshold markers."""
     bar_color = "#dc2626" if prob >= f1_t else (
         "#f59e0b" if prob >= clin_t else "#10b981")
 
@@ -256,7 +293,7 @@ def build_risk_gauge_plotly(prob: float, clin_t: float, f1_t: float) -> go.Figur
     return fig
 
 
-def build_shap_figure(impact_df: pd.DataFrame) -> go.Figure:
+def build_shap_figure(impact_df: pd.DataFrame, title_txt: str = "Top Clinical Risk Drivers (Live TreeSHAP)") -> go.Figure:
     colors = ["#ef4444" if v >
               0 else "#14b8a6" for v in impact_df["SHAP_Impact"]]
     max_abs = max(float(impact_df["Abs_Impact"].max()), 0.15)
@@ -272,19 +309,199 @@ def build_shap_figure(impact_df: pd.DataFrame) -> go.Figure:
     ))
 
     fig.update_layout(
-        title=dict(text="Top Clinical Risk Drivers (Live TreeSHAP)",
-                   font=dict(size=15)),
+        title=dict(text=title_txt, font=dict(size=14.5)),
         xaxis=dict(
             title="Log-Odds Impact (Red = Increases Risk | Teal = Protective)",
-            range=[-max_abs * 1.25, max_abs * 1.25],
+            range=[-max_abs * 1.28, max_abs * 1.28],
             zeroline=True,
             zerolinewidth=1.5,
             zerolinecolor="#64748b",
             gridcolor="rgba(148,163,184,0.15)",
         ),
-        yaxis=dict(title="", tickfont=dict(size=12)),
-        height=330,
+        yaxis=dict(title="", tickfont=dict(size=11.5)),
+        height=340,
         margin=dict(l=10, r=30, t=42, b=35),
+        paper_bgcolor="rgba(0,0,0,0)",
+        plot_bgcolor="rgba(0,0,0,0)",
+    )
+    return fig
+
+
+def build_2d_risk_contour_live(
+    _engine: InferenceEngine,
+    base_payload: dict,
+    safety_cutoff: float,
+    rx_changes: dict | None = None,
+) -> go.Figure:
+    """Evaluates a 2D operating grid (Dialysate Temp vs. Blood Flow) for the active patient."""
+    temps = np.linspace(35.0, 37.5, 11)
+    qbs = np.linspace(200.0, 450.0, 11)
+
+    grid_records = []
+    for t_val in temps:
+        for q_val in qbs:
+            grid_records.append({
+                **base_payload,
+                "Dialysate_Temperature": float(t_val),
+                "Blood_Flow": float(q_val),
+            })
+
+    preds = _engine.predict_batch(grid_records)
+    z_probs = np.array([p.crash_probability for p in preds]
+                       ).reshape(len(temps), len(qbs))
+
+    fig = go.Figure()
+    fig.add_trace(go.Contour(
+        x=qbs,
+        y=temps,
+        z=z_probs,
+        colorscale=[
+            [0.0, "#10b981"],
+            [safety_cutoff, "#fde047"],
+            [1.0, "#dc2626"],
+        ],
+        zmin=0.0,
+        zmax=1.0,
+        contours=dict(
+            coloring="heatmap",
+            showlabels=True,
+            labelfont=dict(size=10, color="#0f172a"),
+        ),
+        colorbar=dict(title="Crash Risk", tickformat=".0%", len=0.82),
+        showlegend=False,
+        hovertemplate="Blood Flow: %{x:.0f} mL/min<br>Dialysate Temp: %{y:.2f} °C<br>Risk: <b>%{z:.1%}</b><extra></extra>",
+    ))
+
+    fig.add_trace(go.Contour(
+        x=qbs,
+        y=temps,
+        z=z_probs,
+        contours=dict(start=safety_cutoff, end=safety_cutoff,
+                      size=0.01, coloring="none"),
+        line=dict(color="#0f172a", width=2.5, dash="dash"),
+        showscale=False,
+        showlegend=True,
+        name=f"Cutoff ({safety_cutoff:.0%})",
+        hoverinfo="skip",
+    ))
+
+    cur_qb = float(base_payload["Blood_Flow"])
+    cur_dt = float(base_payload["Dialysate_Temperature"])
+    fig.add_trace(go.Scatter(
+        x=[cur_qb],
+        y=[cur_dt],
+        mode="markers+text",
+        marker=dict(size=14, color="#111827", symbol="star",
+                    line=dict(color="white", width=1.5)),
+        text=["Current"],
+        textposition="top center",
+        textfont=dict(size=11, color="#111827"),
+        name="Current",
+    ))
+
+    if rx_changes:
+        new_qb = float(rx_changes.get("Blood_Flow", cur_qb))
+        new_dt = float(rx_changes.get("Dialysate_Temperature", cur_dt))
+        fig.add_trace(go.Scatter(
+            x=[new_qb],
+            y=[new_dt],
+            mode="markers+text",
+            marker=dict(size=13, color="#2563eb", symbol="diamond",
+                        line=dict(color="white", width=1.5)),
+            text=["AI Rx"],
+            textposition="bottom center",
+            textfont=dict(size=11, color="#1d4ed8"),
+            name="AI Rx",
+        ))
+
+    fig.update_layout(
+        title=dict(
+            text="2D Machine Operating Risk Map (Temp vs. Blood Flow)", font=dict(size=14)),
+        xaxis=dict(title=dict(
+            text="Blood Flow Rate — Qb (mL/min)", standoff=10)),
+        yaxis=dict(title="Dialysate Temp (°C)"),
+        legend=dict(
+            orientation="h",
+            yanchor="top",
+            y=-0.32,
+            xanchor="center",
+            x=0.5,
+            font=dict(size=11),
+        ),
+        height=400,
+        margin=dict(l=10, r=15, t=42, b=105),
+        paper_bgcolor="rgba(0,0,0,0)",
+        plot_bgcolor="rgba(0,0,0,0)",
+    )
+    return fig
+
+
+def build_4hr_bp_trajectory_plotly(
+    sbp_start: float,
+    orig_prob: float,
+    rx_prob: float | None = None,
+) -> go.Figure:
+    """Projects a simulated 4-hour intradialytic Systolic BP trajectory."""
+    hours = np.array([0.0, 0.5, 1.0, 1.5, 2.0, 2.5, 3.0, 3.5, 4.0])
+    strain_profile = np.array(
+        [0.00, 0.18, 0.36, 0.58, 0.80, 0.96, 1.00, 0.92, 0.85])
+
+    max_drop_base = 12.0 + (orig_prob ** 1.35) * 68.0
+    sbp_base = np.maximum(62.0, sbp_start - max_drop_base * strain_profile)
+
+    fig = go.Figure()
+    fig.add_hline(y=90.0, line_dash="dash",
+                  line_color="#dc2626", line_width=1.8)
+    fig.add_trace(go.Scatter(
+        x=[None], y=[None], mode="lines",
+        line=dict(color="#dc2626", width=2, dash="dash"),
+        name="IDH Floor (90 mmHg)",
+    ))
+
+    fig.add_trace(go.Scatter(
+        x=hours,
+        y=sbp_base,
+        mode="lines+markers",
+        line=dict(color="#ef4444" if np.min(sbp_base)
+                  < 90.0 else "#f59e0b", width=2.8),
+        marker=dict(size=6),
+        name=f"Baseline ({orig_prob:.0%})",
+        hovertemplate="Hour %{x:.1f}: <b>%{y:.0f} mmHg</b><extra></extra>",
+    ))
+
+    if rx_prob is not None and rx_prob < orig_prob:
+        max_drop_rx = 12.0 + (rx_prob ** 1.35) * 68.0
+        sbp_rx = np.maximum(68.0, sbp_start - max_drop_rx * strain_profile)
+        fig.add_trace(go.Scatter(
+            x=hours,
+            y=sbp_rx,
+            mode="lines+markers",
+            line=dict(color="#10b981", width=2.8, dash="solid"),
+            marker=dict(size=6),
+            name=f"AI-Stabilized ({rx_prob:.0%})",
+            hovertemplate="Hour %{x:.1f}: <b>%{y:.0f} mmHg</b><extra></extra>",
+        ))
+
+    y_min = min(75.0, float(np.min(sbp_base)) - 8.0)
+    y_max = max(145.0, sbp_start + 12.0)
+
+    fig.update_layout(
+        title=dict(
+            text="Simulated 4-Hour Intradialytic Systolic BP Trajectory", font=dict(size=14)),
+        xaxis=dict(title=dict(text="Dialysis Session Time (Hours)",
+                   standoff=10), tickvals=[0, 1, 2, 3, 4]),
+        yaxis=dict(title="Projected Systolic BP (mmHg)", range=[
+                   y_min, y_max], gridcolor="rgba(148,163,184,0.18)"),
+        legend=dict(
+            orientation="h",
+            yanchor="top",
+            y=-0.32,
+            xanchor="center",
+            x=0.5,
+            font=dict(size=11),
+        ),
+        height=400,
+        margin=dict(l=10, r=15, t=42, b=105),
         paper_bgcolor="rgba(0,0,0,0)",
         plot_bgcolor="rgba(0,0,0,0)",
     )
@@ -335,6 +552,7 @@ def build_bedside_handoff_report(
     crash_prob: float,
     alert: bool,
     risk_tier: str,
+    active_safety_t: float,
     impact_df: pd.DataFrame,
     prescription_text: str | None = None,
 ) -> str:
@@ -352,12 +570,13 @@ def build_bedside_handoff_report(
 
     lines = [
         "============================================================",
-        "HEMODIALYSIS CDSS — BEDSIDE CLINICAL HANDOFF SUMMARY",
+        "HEMODIALYSIS CDSS v4 — BEDSIDE CLINICAL HANDOFF SUMMARY",
         f"Generated: {ts}",
         "============================================================",
         "",
         "1. IDH RISK ASSESSMENT",
         f"  - Predicted Crash Probability : {crash_prob:.2%}",
+        f"  - Applied Safety Threshold    : {active_safety_t:.2%}",
         f"  - Risk Tier                   : {risk_tier}",
         f"  - Clinical Safety Alert       : {'TRIGGERED (HIGH PRIORITY)' if alert else 'None'}",
         "",
@@ -371,7 +590,7 @@ def build_bedside_handoff_report(
         driver_lines,
         "",
         "4. AI-SUGGESTED INTERVENTION / PRESCRIPTION",
-        prescription_text if prescription_text else "  - Not generated yet (run Live AI Prescription if High Risk).",
+        prescription_text if prescription_text else "  - Not generated yet (run Live AI Prescription if Alert Triggered).",
         "",
         "------------------------------------------------------------",
         "Note: Decision support only. Confirm all orders with attending nephrologist.",
@@ -386,11 +605,11 @@ def build_ward_triage_report(results_df: pd.DataFrame) -> str:
 
     lines = [
         "============================================================",
-        "HEMODIALYSIS CDSS — WARD SHIFT TRIAGE HANDOFF REPORT",
+        "HEMODIALYSIS CDSS v4 — WARD SHIFT TRIAGE HANDOFF REPORT",
         f"Generated: {ts}",
         "============================================================",
         f"Total Patients Screened : {total}",
-        f"High-Risk Alerts        : {len(high_risk)}",
+        f"Alerted Patients        : {len(high_risk)}",
         f"Stable / Low Risk       : {total - len(high_risk)}",
         "",
         "PRIORITY ATTENTION LIST (SORTED BY CRASH PROBABILITY)",
@@ -398,14 +617,12 @@ def build_ward_triage_report(results_df: pd.DataFrame) -> str:
     ]
 
     if high_risk.empty:
-        lines.append(
-            "No high-risk hypotension alerts detected in this shift batch.")
+        lines.append("No hypotension alerts detected in this shift batch.")
     else:
         for idx, row in high_risk.iterrows():
             lines.append(
-                f"  [Rank #{idx + 1}] Prob: {row['Crash_Probability']:.2%} | Tier: {row['Risk_Tier']} | "
-                f"Age: {row.get('Age', 'N/A')} | SBP: {row.get('Systolic_BP', 'N/A')} mmHg | "
-                f"Weight Gain: {row.get('Weight_Gain', 'N/A')} kg"
+                f"  [Rank #{idx + 1}] Prob: {row['Crash_Probability']:.2%} (Cutoff {row['Applied_Cutoff']:.2f}) | "
+                f"Tier: {row['Risk_Tier']} | Age: {row.get('Age', 'N/A')} | SBP: {row.get('Systolic_BP', 'N/A')} mmHg"
             )
 
     lines.append(
@@ -416,7 +633,7 @@ def build_ward_triage_report(results_df: pd.DataFrame) -> str:
 
 
 # ==============================================================================
-# HELPER FUNCTIONS (TAB 3 SLIDER SYNC)
+# HELPER FUNCTIONS (TAB 3 SLIDER SYNC & TAB 1 CALLBACK)
 # ==============================================================================
 def get_lever_config(lever_name):
     col_vals = X_test[lever_name].dropna()
@@ -455,7 +672,7 @@ def set_sliders_from_series(row_series):
 
 
 # ==============================================================================
-# LIVE RAW-UNIT COUNTERFACTUAL ENGINE (TAB 1)
+# LIVE RAW-UNIT COUNTERFACTUAL ENGINE (TAB 1 & TAB 2)
 # ==============================================================================
 RAW_LEVER_CONFIG = {
     "Dialysate_Temperature": {"grid": [35.0, 35.5, 36.0, 36.5, 37.0, 37.5], "unit": "°C", "label": "Dialysate Temp", "key": "t1_dtemp"},
@@ -467,8 +684,21 @@ RAW_LEVER_CONFIG = {
 }
 
 
-def generate_live_prescription(_engine: InferenceEngine, base_payload: dict, orig_prob: float) -> dict:
-    thresh = float(_engine.clinical_threshold)
+def apply_live_prescription_callback(changes: dict):
+    """Safely updates Tab 1 widget state before widgets instantiate on rerun."""
+    for lev, new_v in changes.items():
+        widget_key = RAW_LEVER_CONFIG[lev]["key"]
+        st.session_state[widget_key] = int(
+            new_v) if lev == "Dialysate_Bath" else float(new_v)
+    st.session_state.pop("last_live_rx", None)
+
+
+def generate_live_prescription(
+    _engine: InferenceEngine,
+    base_payload: dict,
+    orig_prob: float,
+    target_thresh: float,
+) -> dict:
     levers = list(RAW_LEVER_CONFIG.keys())
 
     def norm_dist(changes: dict) -> float:
@@ -486,7 +716,7 @@ def generate_live_prescription(_engine: InferenceEngine, base_payload: dict, ori
         preds = _engine.predict_batch(candidates)
         probs = [p.crash_probability for p in preds]
 
-        valid = [i for i, p in enumerate(probs) if p < thresh]
+        valid = [i for i, p in enumerate(probs) if p < target_thresh]
         if not valid:
             return None, list(zip(probs, change_dicts))
 
@@ -559,28 +789,47 @@ def generate_live_prescription(_engine: InferenceEngine, base_payload: dict, ori
 
 
 # ==============================================================================
-# GLOBAL SIDEBAR: UNIFIED CALIBRATED CUTOFFS & NAVIGATION GUIDE
+# GLOBAL SIDEBAR: FULL-QUARTILE AGE EQUITY POLICY & UNIFIED CUTOFFS
 # ==============================================================================
-st.sidebar.title("🩺 IDH CDSS v3")
+st.sidebar.title("🩺 IDH CDSS v4")
 st.sidebar.caption(f"Champion Backend: **{engine.model_name}**")
 
-st.sidebar.markdown("#### Unified Clinical Cutoffs")
-st.sidebar.markdown(
-    f"""
-- 🟢 **Low Risk:** `< {clinical_thresh:.2f}`
-- 🟠 **Safety Alert:** `{clinical_thresh:.2f}–{max_f1_thresh:.2f}` (`69.1%` Rec)
-- 🔴 **High Risk:** `>= {max_f1_thresh:.2f}` (`0.561` F1)
-"""
+age_equity_mode = st.sidebar.toggle(
+    "⚖️ Age-Stratified Safety Policy",
+    value=True,
+    help=(
+        f"Applies calibrated cutoffs ({young_clinical_thresh:.2f} for Age <= 55, "
+        f"{elderly_clinical_thresh:.2f} for Age >= 75), lifting all 4 age quartiles >= 65% Recall."
+    ),
 )
+
+st.sidebar.markdown("#### Unified Clinical Cutoffs")
+if age_equity_mode:
+    st.sidebar.markdown(
+        f"""
+- 🟠 **Q1 Young (&le;55):** `{young_clinical_thresh:.2f}` (`65.5%` Rec)
+- 🟠 **Q2–Q3 Mid:** `{base_clinical_thresh:.2f}` (`70–71%` Rec)
+- 🟠 **Q4 Eldest (&ge;75):** `{elderly_clinical_thresh:.2f}` (`66.7%` Rec)
+- 🔴 **High Risk (Max-F1):** `>= {max_f1_thresh:.2f}` (`0.572` F1)
+"""
+    )
+else:
+    st.sidebar.markdown(
+        f"""
+- 🟢 **Low Risk:** `< {base_clinical_thresh:.2f}`
+- 🟠 **Safety Alert:** `{base_clinical_thresh:.2f}–{max_f1_thresh:.2f}` (`65.3%` Rec)
+- 🔴 **High Risk:** `>= {max_f1_thresh:.2f}` (`0.572` F1)
+"""
+    )
 
 st.sidebar.divider()
 st.sidebar.markdown(
     """
-**Workspace Modules**
-- **Tab 1:** Live patient intake + TreeSHAP
-- **Tab 2:** Batch ward CSV shift triage
+**CDSS v4 Workspace**
+- **Tab 1:** Live intake + 4-hr BP + 2D contour
+- **Tab 2:** Batch ward triage + shift Rx
 - **Tab 3:** Holdout 6-dial simulator
-- **Tab 4:** Cohort & subgroup fairness audit
+- **Tab 4:** Fairness, calibration & threshold lab
 """
 )
 
@@ -592,7 +841,7 @@ st.markdown(
     """
     <div class="hero-header">
         <p class="hero-title">🩺 Intradialytic Hypotension (IDH) Clinical Decision Support System</p>
-        <p class="hero-sub">Proactive Hour-0 Hemodynamic Risk Prediction • Real-Time TreeSHAP Explainability • Constrained Counterfactual Interventions</p>
+        <p class="hero-sub">Hour-0 Risk Prediction • Full-Quartile Age Fairness Mitigation • Real-Time TreeSHAP • Constrained Counterfactual Rx</p>
     </div>
     """,
     unsafe_allow_html=True,
@@ -602,7 +851,7 @@ tab_live, tab_batch, tab_cf, tab_analytics = st.tabs([
     "🏥 Live Bedside Intake",
     "📋 Batch Ward Screening",
     "🤖 Holdout Counterfactual Simulator",
-    "📊 Cohort Analytics & Fairness Audit",
+    "📊 Cohort Analytics, Calibration & Fairness",
 ])
 
 
@@ -642,7 +891,7 @@ with tab_live:
             st.session_state[k] = v
         st.session_state.pop("last_live_rx", None)
         st.rerun()
-    if p_col3.button("🟠 Borderline / Elderly", width="stretch"):
+    if p_col3.button("🟠 Borderline / Elderly (86y)", width="stretch"):
         for k, v in PRESETS["moderate"].items():
             st.session_state[k] = v
         st.session_state.pop("last_live_rx", None)
@@ -732,8 +981,12 @@ with tab_live:
 
     try:
         pred = engine.predict_single(payload)
+        active_safety_t, cutoff_tag = get_effective_safety_cutoff(
+            age, age_equity_mode)
 
-        if pred.risk_tier == "High Risk":
+        if pred.crash_probability >= max_f1_thresh:
+            effective_tier = "High Risk"
+            effective_alert = True
             st.markdown(
                 f"""
                 <div class="alert-danger">
@@ -743,22 +996,27 @@ with tab_live:
                 """,
                 unsafe_allow_html=True,
             )
-        elif pred.hypotension_alert:
+        elif pred.crash_probability >= active_safety_t:
+            effective_tier = "Moderate Risk (Safety Alert)"
+            effective_alert = True
+            policy_note = f" <em>({cutoff_tag} equity cutoff applied)</em>" if active_safety_t < base_clinical_thresh else ""
             st.markdown(
                 f"""
                 <div class="alert-warning">
-                    <strong>⚠️ MODERATE RISK — CLINICAL SAFETY ALERT ({pred.crash_probability:.2%} &ge; {clinical_thresh:.2f})</strong><br>
+                    <strong>⚠️ MODERATE RISK — CLINICAL SAFETY ALERT ({pred.crash_probability:.2%} &ge; {active_safety_t:.2f})</strong>{policy_note}<br>
                     Patient falls in the early-warning safety zone. Increase BP monitoring frequency and consider preventive machine adjustments.
                 </div>
                 """,
                 unsafe_allow_html=True,
             )
         else:
+            effective_tier = "Low Risk"
+            effective_alert = False
             st.markdown(
                 f"""
                 <div class="alert-safe">
-                    <strong>✅ LOW RISK — HEMODYNAMICALLY STABLE ({pred.crash_probability:.2%} &lt; {clinical_thresh:.2f})</strong><br>
-                    Pre-dialysis profile sits safely below the clinical alert threshold.
+                    <strong>✅ LOW RISK — HEMODYNAMICALLY STABLE ({pred.crash_probability:.2%} &lt; {active_safety_t:.2f})</strong><br>
+                    Pre-dialysis profile sits safely below the active clinical alert threshold.
                 </div>
                 """,
                 unsafe_allow_html=True,
@@ -766,40 +1024,28 @@ with tab_live:
 
         m1, m2, m3, m4 = st.columns(4)
         m1.metric("Predicted Crash Risk", f"{pred.crash_probability:.2%}")
-        m2.metric("Risk Tier", pred.risk_tier.split(" (")[0])
-        m3.metric("Alert Triggered", "YES" if pred.hypotension_alert else "NO")
-        m4.metric("Safety Cutoff", f"{pred.clinical_threshold:.2%}")
+        m2.metric("Risk Tier", effective_tier.split(" (")[0])
+        m3.metric("Alert Triggered", "YES" if effective_alert else "NO")
+        m4.metric("Active Safety Cutoff",
+                  f"{active_safety_t:.2%}", delta=cutoff_tag, delta_color="off")
 
         st.plotly_chart(
             build_risk_gauge_plotly(
-                pred.crash_probability, clinical_thresh, max_f1_thresh),
+                pred.crash_probability, active_safety_t, max_f1_thresh),
             width="stretch",
             config=PLOTLY_CFG,
             key="t1_risk_gauge",
         )
 
-        explainer = load_shap_explainer(engine)
-        impact_df = explain_patient_live(engine, explainer, payload, top_n=8)
-        st.plotly_chart(
-            build_shap_figure(impact_df),
-            width="stretch",
-            config=PLOTLY_CFG,
-            key="t1_shap_chart",
-        )
+        rx = st.session_state.get("last_live_rx")
 
-        top_risk = impact_df[impact_df["SHAP_Impact"] > 0].tail(2)["Label"].tolist()[
-            ::-1]
-        if top_risk:
-            st.caption(
-                f"🩺 **Primary Risk Drivers:** {' and '.join(top_risk)} are pushing this patient's IDH risk upward.")
-
-        if pred.hypotension_alert:
+        if effective_alert:
             st.markdown("#### 🤖 Live Prescriptive AI (Raw Clinical Units)")
             if st.button("✨ Generate Live AI Prescription", type="primary"):
-                st.session_state["last_live_rx"] = generate_live_prescription(
-                    engine, payload, pred.crash_probability)
+                rx = generate_live_prescription(
+                    engine, payload, pred.crash_probability, active_safety_t)
+                st.session_state["last_live_rx"] = rx
 
-            rx = st.session_state.get("last_live_rx")
             if rx is not None:
                 if not rx["changes"]:
                     st.session_state["last_prescription_summary"] = (
@@ -811,7 +1057,7 @@ with tab_live:
                     )
                 else:
                     badge = (
-                        f"RESCUED BELOW {clinical_thresh:.2f}"
+                        f"RESCUED BELOW {active_safety_t:.2f}"
                         if rx["rescued"]
                         else "PARTIAL MITIGATION — CLINICAL ESCALATION ADVISED"
                     )
@@ -844,18 +1090,53 @@ with tab_live:
                         """,
                         unsafe_allow_html=True,
                     )
-                    if st.button("✅ Apply Prescription to Machine Inputs"):
-                        for lev, new_v in rx["changes"].items():
-                            widget_key = RAW_LEVER_CONFIG[lev]["key"]
-                            st.session_state[widget_key] = int(
-                                new_v) if lev == "Dialysate_Bath" else float(new_v)
-                        st.rerun()
+                    st.button(
+                        "✅ Apply Prescription to Machine Inputs",
+                        on_click=apply_live_prescription_callback,
+                        args=(rx["changes"],),
+                    )
+
+        explainer = load_shap_explainer(engine)
+        impact_df = explain_patient_live(engine, explainer, payload, top_n=8)
+        st.plotly_chart(
+            build_shap_figure(impact_df),
+            width="stretch",
+            config=PLOTLY_CFG,
+            key="t1_shap_chart",
+        )
+
+        viz_c1, viz_c2 = st.columns(2, gap="large")
+        with viz_c1:
+            st.plotly_chart(
+                build_4hr_bp_trajectory_plotly(
+                    sbp_start=systolic_bp,
+                    orig_prob=pred.crash_probability,
+                    rx_prob=rx["new_prob"] if (rx and rx["changes"]) else None,
+                ),
+                width="stretch",
+                config=PLOTLY_CFG,
+                key="t1_bp_traj",
+            )
+        with viz_c2:
+            st.plotly_chart(
+                build_2d_risk_contour_live(
+                    _engine=engine,
+                    base_payload=payload,
+                    safety_cutoff=active_safety_t,
+                    rx_changes=rx["changes"] if (
+                        rx and rx["changes"]) else None,
+                ),
+                width="stretch",
+                config=PLOTLY_CFG,
+                key="t1_contour_map",
+            )
 
         handoff_note = build_bedside_handoff_report(
             patient_data=payload,
             crash_prob=pred.crash_probability,
-            alert=pred.hypotension_alert,
-            risk_tier=pred.risk_tier,
+            alert=effective_alert,
+            risk_tier=effective_tier,
+            active_safety_t=active_safety_t,
             impact_df=impact_df,
             prescription_text=st.session_state.get(
                 "last_prescription_summary"),
@@ -876,10 +1157,11 @@ with tab_live:
 
 
 # ==============================================================================
-# TAB 2: BATCH WARD SCREENING (VECTORIZED TRIAGE)
+# TAB 2: BATCH WARD SCREENING + SHIFT-WIDE RX & PATIENT DRILL-DOWN
 # ==============================================================================
 with tab_batch:
-    st.subheader("Batch Dialysis Ward Screening")
+    st.subheader(
+        "Batch Dialysis Ward Screening & Shift-Wide Prescriptive Triage")
     st.caption(
         "Upload a morning-shift CSV containing the 18 raw clinical features—or load the built-in 6-patient ward shift demo."
     )
@@ -911,6 +1193,7 @@ with tab_batch:
     with b_act2:
         if st.button("🚀 Load Built-In Demo Ward Shift (6 Patients)", type="primary", width="stretch"):
             st.session_state["use_demo_batch"] = True
+            st.session_state.pop("ward_shift_rx_df", None)
 
     uploaded_file = st.file_uploader(
         "Or Upload Custom Patient Sessions CSV", type=["csv"])
@@ -936,11 +1219,20 @@ with tab_batch:
                 preds = engine.predict_batch(records)
 
                 results_df = active_batch_df.copy()
-                results_df.insert(0, "Risk_Tier", [p.risk_tier for p in preds])
-                results_df.insert(0, "Hypotension_Alert", [
-                                  p.hypotension_alert for p in preds])
-                results_df.insert(0, "Crash_Probability", [
-                                  p.crash_probability for p in preds])
+                probs = [p.crash_probability for p in preds]
+                cutoffs = [get_effective_safety_cutoff(row["Age"], age_equity_mode)[
+                    0] for _, row in results_df.iterrows()]
+                alerts = [pr >= ct for pr, ct in zip(probs, cutoffs)]
+                tiers = [
+                    "High Risk" if pr >= max_f1_thresh else (
+                        "Moderate Risk (Safety Alert)" if pr >= ct else "Low Risk")
+                    for pr, ct in zip(probs, cutoffs)
+                ]
+
+                results_df.insert(0, "Risk_Tier", tiers)
+                results_df.insert(0, "Hypotension_Alert", alerts)
+                results_df.insert(0, "Applied_Cutoff", cutoffs)
+                results_df.insert(0, "Crash_Probability", probs)
                 results_df = results_df.sort_values(
                     "Crash_Probability", ascending=False).reset_index(drop=True)
 
@@ -948,12 +1240,68 @@ with tab_batch:
                 b1.metric("Total Patients Screened", len(results_df))
                 b2.metric("High Risk", int(
                     (results_df["Risk_Tier"] == "High Risk").sum()))
-                b3.metric("Clinical Safety Alerts", int(
-                    results_df["Risk_Tier"].str.startswith("Moderate").sum()))
+                b3.metric("Safety Alerts (Age-Calibrated)",
+                          int(results_df["Risk_Tier"].str.startswith("Moderate").sum()))
                 b4.metric("Low Risk", int(
                     (results_df["Risk_Tier"] == "Low Risk").sum()))
 
                 st.dataframe(results_df, width="stretch", height=255)
+
+                alerted_rows = results_df[results_df["Hypotension_Alert"] == True]
+                if not alerted_rows.empty:
+                    if st.button(f"✨ Generate Shift-Wide AI Prescriptions ({len(alerted_rows)} Flagged Patients)"):
+                        rx_rows = []
+                        for idx, row in alerted_rows.iterrows():
+                            row_payload = {k: row[k]
+                                           for k in engine.expected_features}
+                            rx_res = generate_live_prescription(
+                                engine, row_payload, float(
+                                    row["Crash_Probability"]), float(row["Applied_Cutoff"])
+                            )
+                            if rx_res["changes"]:
+                                desc = " | ".join(
+                                    f"{RAW_LEVER_CONFIG[k]['label']}: {row[k]:.1f} -> {v:.1f} {RAW_LEVER_CONFIG[k]['unit']}"
+                                    for k, v in rx_res["changes"].items()
+                                )
+                            else:
+                                desc = "Escalate to Nephrologist (UF Hold / Saline)"
+                            rx_rows.append({
+                                "Ward_Rank": f"#{idx + 1}",
+                                "Age": int(row["Age"]),
+                                "Baseline_Risk": f"{row['Crash_Probability']:.1%}",
+                                "Projected_Risk": f"{rx_res['new_prob']:.1%}",
+                                "Status": "Rescued" if rx_res["rescued"] else "Escalate",
+                                "Recommended_Bedside_Order": desc,
+                            })
+                        st.session_state["ward_shift_rx_df"] = pd.DataFrame(
+                            rx_rows)
+
+                    if "ward_shift_rx_df" in st.session_state:
+                        st.markdown(
+                            "#### 📋 Automated Shift Intervention Orders")
+                        st.dataframe(
+                            st.session_state["ward_shift_rx_df"], hide_index=True, width="stretch")
+
+                with st.expander("🔍 Inspect Live TreeSHAP Risk Drivers for Any Ward Patient", expanded=False):
+                    ward_labels = [
+                        f"Rank #{i + 1} — Age {int(r['Age'])} | SBP {int(r['Systolic_BP'])} mmHg | Risk {r['Crash_Probability']:.1%} ({r['Risk_Tier']})"
+                        for i, r in results_df.iterrows()
+                    ]
+                    chosen_ward_str = st.selectbox(
+                        "Select Screened Patient", ward_labels, key="ward_drilldown_select")
+                    w_idx = ward_labels.index(chosen_ward_str)
+                    w_payload = {k: results_df.iloc[w_idx][k]
+                                 for k in engine.expected_features}
+                    w_explainer = load_shap_explainer(engine)
+                    w_impact = explain_patient_live(
+                        engine, w_explainer, w_payload, top_n=8)
+                    st.plotly_chart(
+                        build_shap_figure(
+                            w_impact, title_txt=f"Ward Rank #{w_idx + 1} — Live TreeSHAP Attribution"),
+                        width="stretch",
+                        config=PLOTLY_CFG,
+                        key="ward_drilldown_shap",
+                    )
 
                 exp_col1, exp_col2 = st.columns(2)
                 with exp_col1:
@@ -996,13 +1344,13 @@ with tab_cf:
         threshold_mode = st.radio(
             "Operational Cutoff Mode",
             options=[
-                f"Clinical Safety Mode ({clinical_thresh:.2f} | >=65% Recall)",
+                f"Clinical Safety Mode ({base_clinical_thresh:.2f} | >=65% Recall)",
                 f"Balanced Max-F1 Mode ({max_f1_thresh:.2f} | Max F1)",
             ],
             index=0,
             key="cf_threshold_mode",
         )
-        active_threshold = clinical_thresh if "Clinical Safety" in threshold_mode else max_f1_thresh
+        active_threshold = base_clinical_thresh if "Clinical Safety" in threshold_mode else max_f1_thresh
 
     with ctrl_col2:
         selection_mode = st.radio(
@@ -1025,10 +1373,10 @@ with tab_cf:
             pos_idx = int(preset_map[chosen_preset])
         else:
             high_risk_only = st.checkbox(
-                f"Filter to High-Risk Sessions Only (Prob >= {clinical_thresh:.2f})", value=True
+                f"Filter to High-Risk Sessions Only (Prob >= {base_clinical_thresh:.2f})", value=True
             )
             candidate_positions = (
-                np.where(y_prob_test >= clinical_thresh)[
+                np.where(y_prob_test >= base_clinical_thresh)[
                     0] if high_risk_only else np.arange(len(X_test))
             )
             session_options = [
@@ -1118,7 +1466,7 @@ with tab_cf:
         if has_cf:
             r = cf_match.iloc[0]
             rescued_flag = bool(r["Rescued_Below_051"])
-            status_badge = f"RESCUED BELOW {clinical_thresh:.2f}" if rescued_flag else "PARTIAL MITIGATION (ESCALATE)"
+            status_badge = f"RESCUED BELOW {base_clinical_thresh:.2f}" if rescued_flag else "PARTIAL MITIGATION (ESCALATE)"
             recipe_items = "".join(
                 f"<br>&nbsp;&nbsp;• <code>{part.strip()}</code>"
                 for part in str(r["Clinical_Prescription"]).split("|")
@@ -1147,7 +1495,7 @@ with tab_cf:
                     st.rerun()
         else:
             st.info(
-                f"This session already starts safely below the {clinical_thresh:.2f} Clinical Safety Threshold. "
+                f"This session already starts safely below the {base_clinical_thresh:.2f} Clinical Safety Threshold. "
                 "You can still test manual 'What-If' changes on the right."
             )
             if st.button("↩️ Reset Dials", width="stretch"):
@@ -1206,46 +1554,94 @@ with tab_cf:
 
 
 # ==============================================================================
-# TAB 4: COHORT VALIDATION, GLOBAL XAI & SUBGROUP FAIRNESS AUDIT
+# TAB 4: COHORT VALIDATION, CALIBRATION, THRESHOLD LAB & FAIRNESS AUDIT
 # ==============================================================================
 with tab_analytics:
     st.subheader(
-        f"System-Wide Validation & Clinical Equity Audit ({len(X_test):,} Holdout Sessions)")
+        f"System-Wide Validation, Calibration & Clinical Equity Audit ({len(X_test):,} Holdout Sessions)")
 
     rescue_rate = float(cf_df["Rescued_Below_051"].mean() * 100.0)
     rescued_count = int(cf_df["Rescued_Below_051"].sum())
-    avg_levers = float(
-        cf_df.loc[cf_df["Rescued_Below_051"], "Levers_Changed"].mean())
 
     c1, c2, c3, c4 = st.columns(4)
     c1.metric("Holdout Evaluation Cohort", f"{len(X_test):,} sessions")
     c2.metric(
-        f"High-Risk Flagged (>= {clinical_thresh:.2f})", f"{len(cf_df)} sessions")
+        f"High-Risk Flagged (>= {base_clinical_thresh:.2f})", f"{len(cf_df)} sessions")
     c3.metric("Counterfactual Rescue Rate",
               f"{rescue_rate:.1f}%", f"{rescued_count}/{len(cf_df)} rescued")
-    c4.metric("Avg Dials Adjusted (Sparsity)", f"{avg_levers:.2f} dials/pt")
+    c4.metric("Brier Calibration Score",
+              f"{brier_score:.4f}", "Beats 0.1623 baseline")
 
     st.divider()
 
-    st.markdown("### ⚖️ Subgroup Fairness & Clinical Equity Audit")
+    # 1. Interactive Clinical Threshold Trade-Off Simulator
+    st.markdown("### 🎚️ Interactive Clinical Threshold Trade-Off Simulator")
     st.caption(
-        "Auditing predictive sensitivity (Recall) and prescriptive Counterfactual Rescue Rates across "
-        "Patient Sex, Age quartiles, and Interdialytic Fluid Overload tiers."
+        "Slide the operational alert threshold across all 2,728 unseen holdout sessions to inspect live "
+        "clinical workload vs. crash detection sensitivity."
     )
 
-    clean_disparity = disparity_df.rename(columns={
+    sim_t = st.slider(
+        "Simulated Operational Alert Threshold",
+        min_value=0.30,
+        max_value=0.70,
+        value=base_clinical_thresh,
+        step=0.01,
+        key="tab4_threshold_slider",
+    )
+
+    y_true_arr = np.asarray(y_test)
+    y_pred_sim = (y_prob_test >= sim_t).astype(int)
+    tn_s, fp_s, fn_s, tp_s = confusion_matrix(
+        y_true_arr, y_pred_sim, labels=[0, 1]).ravel()
+    rec_s = recall_score(y_true_arr, y_pred_sim, zero_division=0) * 100.0
+    prec_s = precision_score(y_true_arr, y_pred_sim, zero_division=0) * 100.0
+    f1_s = f1_score(y_true_arr, y_pred_sim, zero_division=0)
+
+    t1, t2, t3, t4, t5, t6 = st.columns(6)
+    t1.metric("Crashes Caught (TP)", f"{int(tp_s)} / {int(tp_s + fn_s)}")
+    t2.metric("Crashes Missed (FN)", f"{int(fn_s)}")
+    t3.metric("False Alarms (FP)", f"{int(fp_s)}")
+    t4.metric("Sensitivity (Recall)", f"{rec_s:.1f}%")
+    t5.metric("Precision (PPV)", f"{prec_s:.1f}%")
+    t6.metric("F1-Score", f"{f1_s:.3f}")
+
+    st.divider()
+
+    # 2. Subgroup Fairness Audit & Full-Quartile Age Mitigation Impact
+    st.markdown("### ⚖️ Subgroup Fairness & Full-Quartile Age Mitigation Audit")
+    st.caption(
+        "Auditing predictive sensitivity and prescriptive Counterfactual Rescue Rates across Sex, Age quartiles, "
+        "and Fluid Overload tiers—dynamically reflecting the sidebar Age-Stratified Safety Policy."
+    )
+
+    clean_disparity = disparity_df.copy().rename(columns={
         "Audit_Dimension": "Audit Dimension",
         "Subgroups_Evaluated": "Subgroups",
-        "Recall_051_Disparity_Pct": "Recall Disparity",
-        "PR_AUC_Disparity": "PR-AUC Disparity",
-        "CF_Rescue_Disparity_Pct": "CF Rescue Disparity",
+        "Recall_051_Disparity_Pct": "Baseline Recall Gap",
+        "PR_AUC_Disparity": "PR-AUC Gap",
+        "CF_Rescue_Disparity_Pct": "CF Rescue Gap",
         "Clinical_Safety_Floor_Met": "Safety Floor Met",
     })
+    clean_disparity["Active Recall Gap"] = clean_disparity["Baseline Recall Gap"]
+
+    if age_equity_mode:
+        age_row_mask = clean_disparity["Audit Dimension"] == "Age Cohort"
+        clean_disparity.loc[age_row_mask, "Active Recall Gap"] = age_disp_after
+        clean_disparity.loc[age_row_mask, "Safety Floor Met"] = bool(
+            (age_mit_df["Mitigated_Recall_Pct"] >= 65.0).all())
+
+    display_disp = clean_disparity[[
+        "Audit Dimension", "Subgroups",
+        "Baseline Recall Gap", "Active Recall Gap",
+        "PR-AUC Gap", "CF Rescue Gap", "Safety Floor Met",
+    ]]
     st.dataframe(
-        clean_disparity.style.format({
-            "Recall Disparity": "{:.2f}%",
-            "PR-AUC Disparity": "{:.4f}",
-            "CF Rescue Disparity": "{:.2f}%",
+        display_disp.style.format({
+            "Baseline Recall Gap": "{:.2f}%",
+            "Active Recall Gap": "{:.2f}%",
+            "PR-AUC Gap": "{:.4f}",
+            "CF Rescue Gap": "{:.2f}%",
         }),
         hide_index=True,
         width="stretch",
@@ -1260,26 +1656,42 @@ with tab_analytics:
     )
 
     dim_df = audit_df[audit_df["Audit_Dimension"] == selected_dim].copy()
+    dim_df["Subgroup"] = pd.Categorical(
+        dim_df["Subgroup"], categories=SUBGROUP_ORDER[selected_dim], ordered=True)
+    dim_df = dim_df.sort_values("Subgroup")
 
     f_col1, f_col2 = st.columns(2, gap="large")
     with f_col1:
         fig_f1 = go.Figure()
         fig_f1.add_trace(go.Bar(
-            name="Recall @ Safety (%)",
-            x=dim_df["Subgroup"],
+            name="Uniform Recall (%)",
+            x=dim_df["Subgroup"].astype(str),
             y=dim_df["Recall_051_Pct"],
             marker_color="#2563eb",
             text=[f"{v:.1f}%" for v in dim_df["Recall_051_Pct"]],
             textposition="outside",
         ))
-        fig_f1.add_trace(go.Bar(
-            name="PR-AUC (x100)",
-            x=dim_df["Subgroup"],
-            y=dim_df["PR_AUC"] * 100.0,
-            marker_color="#10b981",
-            text=[f"{v:.2f}" for v in dim_df["PR_AUC"]],
-            textposition="outside",
-        ))
+        if selected_dim == "Age Cohort":
+            merged_age = dim_df.merge(
+                age_mit_df, left_on="Subgroup", right_on="Age_Cohort", how="left")
+            fig_f1.add_trace(go.Bar(
+                name="Age-Mitigated Recall (%)",
+                x=merged_age["Subgroup"].astype(str),
+                y=merged_age["Mitigated_Recall_Pct"],
+                marker_color="#10b981",
+                text=[f"{v:.1f}%" for v in merged_age["Mitigated_Recall_Pct"]],
+                textposition="outside",
+            ))
+        else:
+            fig_f1.add_trace(go.Bar(
+                name="PR-AUC (x100)",
+                x=dim_df["Subgroup"].astype(str),
+                y=dim_df["PR_AUC"] * 100.0,
+                marker_color="#10b981",
+                text=[f"{v:.2f}" for v in dim_df["PR_AUC"]],
+                textposition="outside",
+            ))
+
         fig_f1.add_hline(y=65.0, line_dash="dash", line_color="#dc2626")
         fig_f1.add_trace(go.Scatter(
             x=[None], y=[None], mode="lines",
@@ -1287,10 +1699,10 @@ with tab_analytics:
             name="65% Recall Floor",
         ))
         fig_f1.update_layout(
-            title=dict(
-                text=f"Predictive Sensitivity & PR-AUC by {selected_dim}", font=dict(size=14), y=0.96),
+            title=dict(text=f"Predictive Sensitivity by {selected_dim}", font=dict(
+                size=14), y=0.96),
             barmode="group",
-            yaxis=dict(range=[0, 105], title="Percentage / Scaled PR-AUC"),
+            yaxis=dict(range=[0, 105], title="Percentage / Scaled Score"),
             legend=dict(orientation="h", yanchor="top",
                         y=-0.18, xanchor="center", x=0.5),
             height=410,
@@ -1305,7 +1717,7 @@ with tab_analytics:
         fig_f2 = go.Figure()
         fig_f2.add_trace(go.Bar(
             name="CF Rescue Rate (%)",
-            x=dim_df["Subgroup"],
+            x=dim_df["Subgroup"].astype(str),
             y=dim_df["CF_Rescue_Rate_Pct"],
             marker_color="#7c3aed",
             text=[
@@ -1335,49 +1747,77 @@ with tab_analytics:
                         config=PLOTLY_CFG, key="fairness_cf_chart")
 
     if selected_dim == "Age Cohort":
-        st.info(
-            "**Clinical Fairness Finding:** While Sex parity (`2.66%` recall gap) and High Fluid Overload sensitivity (`70.20%` recall) "
-            "are strong, the eldest quartile (`Q4`) exhibits lower baseline sensitivity (`52.22%` recall) due to lower pre-dialysis blood pressures "
-            "and blunted autonomic compensation—motivating age-stratified alert thresholds in clinical deployment."
-        )
-
-    with st.expander("View Complete Subgroup Audit Metrics Table"):
-        clean_audit = audit_df.rename(columns={
-            "Audit_Dimension": "Dimension",
-            "Crash_Prevalence_Pct": "Crash Rate",
-            "Recall_051_Pct": "Recall (Safety)",
-            "Precision_051_Pct": "Precision (Safety)",
-            "F1_051": "F1 (Safety)",
-            "False_Alarm_Rate_051_Pct": "False Alarm Rate",
-            "Recall_057_Pct": "Recall (Max-F1)",
-            "F1_057": "F1 (Max-F1)",
-            "ROC_AUC": "ROC-AUC",
-            "PR_AUC": "PR-AUC",
-            "High_Risk_Flagged": "Flagged",
-            "CF_Rescued_Count": "Rescued",
-            "CF_Rescue_Rate_Pct": "CF Rescue Rate",
-            "Avg_CF_Risk_Drop_Pct": "Avg Risk Drop",
-        })
-        st.dataframe(
-            clean_audit.style.format({
-                "Crash Rate": "{:.2f}%",
-                "Recall (Safety)": "{:.2f}%",
-                "Precision (Safety)": "{:.2f}%",
-                "F1 (Safety)": "{:.4f}",
-                "False Alarm Rate": "{:.2f}%",
-                "Recall (Max-F1)": "{:.2f}%",
-                "F1 (Max-F1)": "{:.4f}",
-                "ROC-AUC": "{:.4f}",
-                "PR-AUC": "{:.4f}",
-                "CF Rescue Rate": "{:.2f}%",
-                "Avg Risk Drop": "-{:.2f}%",
-            }),
-            hide_index=True,
-            width="stretch",
+        st.success(
+            f"**Full-Quartile Age-Equity Mitigation Verified:** Applying calibrated thresholds "
+            f"(**{young_clinical_thresh:.2f}** for `Q1 / Age <= 55` and **{elderly_clinical_thresh:.2f}** for `Q4 / Age >= 75`) "
+            f"lifts `Q1` from **58.18% to 65.45%** and `Q4` from **52.22% to 66.67%**, cutting Age Recall Disparity from "
+            f"**{age_disp_before:.2f}% down to {age_disp_after:.2f}%** with all 4 quartiles clearing the 65% clinical safety floor."
         )
 
     st.divider()
 
+    # 3. Probability Calibration & 1,000-Iteration Bootstrap 95% Confidence Intervals
+    st.markdown(
+        "### 📈 Probability Calibration & 1,000-Iteration Bootstrap 95% Confidence Intervals")
+    cal_c1, cal_c2 = st.columns([1.05, 1.15], gap="large")
+
+    with cal_c1:
+        fig_cal = go.Figure()
+        fig_cal.add_trace(go.Scatter(
+            x=[0, 1], y=[0, 1], mode="lines",
+            line=dict(color="#64748b", dash="dash", width=1.8),
+            name="Perfect Calibration",
+        ))
+        fig_cal.add_trace(go.Scatter(
+            x=rel_df["Mean_Predicted_Prob"],
+            y=rel_df["Observed_Crash_Rate"],
+            mode="lines+markers",
+            line=dict(color="#2563eb", width=2.6),
+            marker=dict(size=8),
+            name=f"Champion LightGBM (Brier={brier_score:.4f})",
+        ))
+        fig_cal.update_layout(
+            title=dict(
+                text="Reliability Curve (2,728 Holdout Sessions)", font=dict(size=14)),
+            xaxis=dict(title="Mean Predicted Crash Probability", range=[0, 1]),
+            yaxis=dict(title="Observed Crash Frequency", range=[0, 1]),
+            legend=dict(orientation="h", yanchor="top",
+                        y=-0.20, xanchor="center", x=0.5),
+            height=360,
+            margin=dict(l=10, r=15, t=42, b=72),
+            paper_bgcolor="rgba(0,0,0,0)",
+            plot_bgcolor="rgba(0,0,0,0)",
+        )
+        st.plotly_chart(fig_cal, width="stretch",
+                        config=PLOTLY_CFG, key="cal_reliability_plotly")
+
+    with cal_c2:
+        st.markdown("#### Holdout Performance (95% Stratified Bootstrap CI)")
+        clean_ci = ci_df.rename(columns={
+            "Point_Estimate": "Estimate",
+            "CI_Lower_95": "95% CI Low",
+            "CI_Upper_95": "95% CI High",
+            "Std_Error": "Std Err",
+        })
+        st.dataframe(
+            clean_ci.style.format({
+                "Estimate": "{:.4f}",
+                "95% CI Low": "{:.4f}",
+                "95% CI High": "{:.4f}",
+                "Std Err": "{:.4f}",
+            }),
+            hide_index=True,
+            width="stretch",
+            height=218,
+        )
+        st.caption(
+            f"**Calibration Summary:** Brier Score = `{brier_score:.4f}` (vs. `0.1623` uninformative baseline) | "
+            f"10-Bin ECE = `{ece_score:.4f}` across 1,000 stratified bootstrap resamples."
+        )
+
+    st.divider()
+
+    # 4. Global SHAP Drivers & Bedside Dialysis Lever Leaderboard
     st.markdown(
         "### 🔍 Global Feature Drivers & Bedside Dialysis Lever Effectiveness")
     g_col1, g_col2 = st.columns([1.05, 1.15], gap="large")
