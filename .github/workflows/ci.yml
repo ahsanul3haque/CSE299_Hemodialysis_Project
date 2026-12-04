@@ -2,7 +2,7 @@ name: Clinical Pipeline CI
 
 on:
   push:
-    branches: [ main, Ahsanul ]
+    branches: [ main, Ahsanul, Amin ]
   pull_request:
     branches: [ main ]
 
