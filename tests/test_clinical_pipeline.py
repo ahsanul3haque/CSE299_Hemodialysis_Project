@@ -2,7 +2,7 @@
 # TEST SUITE: tests/test_clinical_pipeline.py
 # OBJECTIVE: Automated verification of clinical input guardrails, counterfactual
 #            immutability/plausibility constraints, SHAP additivity, fairness
-#            coverage, and real-time bedside inference latency.
+#            coverage, probability calibration, and full-quartile age mitigation.
 # RUN COMMAND:
 #   pytest -v
 # ==============================================================================
@@ -54,12 +54,10 @@ def loaded_artifacts():
     shap_b = joblib.load(PROJECT_ROOT / "models/shap_bundle.pkl")
     cf_b = joblib.load(PROJECT_ROOT / "models/counterfactual_bundle.pkl")
     fair_b = joblib.load(PROJECT_ROOT / "models/fairness_bundle.pkl")
-    return engine, tuned, shap_b, cf_b, fair_b
+    cal_b = joblib.load(PROJECT_ROOT / "models/calibration_bundle.pkl")
+    return engine, tuned, shap_b, cf_b, fair_b, cal_b
 
 
-# ==============================================================================
-# 1. PYDANTIC PHYSIOLOGICAL GUARDRAIL & INFERENCE ENGINE TESTS
-# ==============================================================================
 def test_pydantic_rejects_impossible_blood_pressure(valid_patient_payload):
     """Systolic BP must strictly exceed Diastolic BP; inverted values must raise ValidationError."""
     bad_payload = {**valid_patient_payload,
@@ -81,7 +79,7 @@ def test_pydantic_rejects_out_of_bounds_vitals(valid_patient_payload):
 
 def test_inference_engine_single_and_batch_consistency(loaded_artifacts, valid_patient_payload):
     """Single-patient and batch inference must return identical probabilities and valid risk tiers."""
-    engine, _, _, _, _ = loaded_artifacts
+    engine, _, _, _, _, _ = loaded_artifacts
     single_res = engine.predict_single(valid_patient_payload)
     batch_res = engine.predict_batch(
         [valid_patient_payload, valid_patient_payload])
@@ -99,8 +97,8 @@ def test_inference_engine_single_and_batch_consistency(loaded_artifacts, valid_p
 
 def test_inference_latency_sla(loaded_artifacts, valid_patient_payload):
     """Single bedside inference must execute well under the 50 ms real-time clinical SLA."""
-    engine, _, _, _, _ = loaded_artifacts
-    engine.predict_single(valid_patient_payload)  # Warm-up
+    engine, _, _, _, _, _ = loaded_artifacts
+    engine.predict_single(valid_patient_payload)
 
     start = time.perf_counter()
     for _ in range(20):
@@ -110,12 +108,9 @@ def test_inference_latency_sla(loaded_artifacts, valid_patient_payload):
     assert avg_ms < 50.0, f"Single-patient latency too high: {avg_ms:.2f} ms"
 
 
-# ==============================================================================
-# 2. COUNTERFACTUAL SAFETY, IMMUTABILITY & PLAUSIBILITY TESTS
-# ==============================================================================
 def test_counterfactual_immutable_features_never_change(loaded_artifacts):
     """All immutable patient baselines must remain 100% unchanged across every prescription."""
-    _, tuned, _, cf_b, _ = loaded_artifacts
+    _, tuned, _, cf_b, _, _ = loaded_artifacts
     X_test = tuned["X_test"]
     levers = cf_b["actionable_levers"]
     immutable_cols = cf_b["immutable_features"]
@@ -135,7 +130,7 @@ def test_counterfactual_immutable_features_never_change(loaded_artifacts):
 
 def test_counterfactual_levers_within_hospital_bounds(loaded_artifacts):
     """Every modified dialysis machine setting must lie strictly inside empirical operating bounds."""
-    _, tuned, _, cf_b, _ = loaded_artifacts
+    _, tuned, _, cf_b, _, _ = loaded_artifacts
     X_test = tuned["X_test"]
     levers = cf_b["actionable_levers"]
     lever_grids = cf_b["lever_grids"]
@@ -159,12 +154,9 @@ def test_counterfactual_levers_within_hospital_bounds(loaded_artifacts):
                 )
 
 
-# ==============================================================================
-# 3. SHAP EXPLAINABILITY ADDITIVITY & FAIRNESS AUDIT COVERAGE TESTS
-# ==============================================================================
 def test_shap_mathematical_additivity(loaded_artifacts):
     """Base log-odds plus exact TreeSHAP values must match raw LightGBM margin output."""
-    _, tuned, shap_b, _, _ = loaded_artifacts
+    _, tuned, shap_b, _, _, _ = loaded_artifacts
     X_test = tuned["X_test"]
     model = tuned["models"]["LightGBM (Weighted)"]["best_estimator"]
     shap_exp = shap_b["shap_explanation"]
@@ -179,7 +171,7 @@ def test_shap_mathematical_additivity(loaded_artifacts):
 
 def test_fairness_audit_covers_all_holdout_sessions(loaded_artifacts):
     """Each audit dimension in fairness_bundle.pkl must account for all 2,728 holdout sessions."""
-    _, tuned, _, _, fair_b = loaded_artifacts
+    _, tuned, _, _, fair_b, _ = loaded_artifacts
     total_holdout = len(tuned["X_test"])
     audit_df = fair_b["audit_df"]
 
@@ -187,3 +179,25 @@ def test_fairness_audit_covers_all_holdout_sessions(loaded_artifacts):
         assert int(grp["Sessions"].sum()) == total_holdout, (
             f"Fairness dimension '{dim}' summed to {grp['Sessions'].sum()} != {total_holdout}"
         )
+
+
+def test_calibration_brier_and_bootstrap_bounds(loaded_artifacts):
+    """Brier score must beat naive prevalence baseline and 95% CIs must bracket point estimates."""
+    _, _, _, _, _, cal_b = loaded_artifacts
+    assert cal_b["brier_score"] < 0.1623
+    assert cal_b["ece"] < 0.15
+
+    ci_df = cal_b["bootstrap_ci_df"]
+    for _, row in ci_df.iterrows():
+        assert row["CI_Lower_95"] <= row["Point_Estimate"] <= row["CI_Upper_95"]
+
+
+def test_age_stratified_mitigation_meets_safety_floor(loaded_artifacts):
+    """Full-quartile age calibration must lift ALL 4 age quartiles (Q1-Q4) to >= 65% sensitivity."""
+    _, _, _, _, _, cal_b = loaded_artifacts
+    comp_df = cal_b["age_mitigation_df"]
+
+    assert (comp_df["Mitigated_Recall_Pct"] >= 65.0).all(), (
+        f"Not all age quartiles met 65% floor: {comp_df[['Age_Cohort', 'Mitigated_Recall_Pct']].to_dict('records')}"
+    )
+    assert cal_b["age_recall_disparity_after"] < cal_b["age_recall_disparity_before"]
