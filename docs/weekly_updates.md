@@ -124,3 +124,39 @@ In Week 7, we unified Track A's end-to-end production `InferenceEngine` (`models
 2. **Subgroup Fairness & Clinical Equity Audit (`src/fairness_audit.py`):** Evaluated predictive sensitivity, PR-AUC, false alarm rates, and counterfactual machine rescue rates across **Patient Sex** (`2.66%` Recall disparity; `63.41%` Female vs. `66.07%` Male sensitivity), **Fluid Overload Tiers** (`70.20%` Recall for high fluid overload patients), and **Age Quartiles** (uncovering a `52.22%` sensitivity floor in the eldest `Q4` quartile due to lower baseline blood pressures, motivating age-stratified threshold calibration). Exported `data/fairness_audit_summary.csv`, `models/fairness_bundle.pkl`, `visualizations/fairness_*.png`, and `docs/fairness_report.md`.
 3. **Automated Clinical Safety Guardrails (`tests/test_clinical_pipeline.py`):** Built and passed **8 automated `pytest` tests** verifying Pydantic vital-sign validation (`Systolic_BP > Diastolic_BP`), single-vs-batch inference parity, `< 50 ms` bedside inference latency SLA, zero mutation of all `20` immutable patient baselines across all `730` counterfactual prescriptions, 5th–95th percentile operating bounds on all `6` dials, exact TreeSHAP additivity, and complete subgroup audit coverage.
 4. **CDSS v3 Deployment (`app_v3.py` / `app.py`):** Preserved prior UI milestones (`app_v1.py` and `app_v2.py`), resolved Tab 1/Tab 2 runtime defects (`NameError` in gauge rendering and duplicate CSV export IDs), added one-click prescription application and built-in ward shift demo screening, and integrated **Tab 4: Cohort Analytics & Fairness Audit**.
+
+## Week 8
+**Date:** November 30, 2026
+
+**Status:** Complete
+
+**Update Summary:**
+1. **Probability Calibration & Statistical Confidence (`src/calibration_audit.py`):**
+   - Evaluated probability reliability across all **2,728 unseen holdout sessions**, achieving a **Brier Score of `0.1417`** (beating the `0.1623` naive prevalence baseline) and **10-bin ECE of `0.1333`**.
+   - Computed **1,000-iteration stratified bootstrap 95% confidence intervals** for Champion `LightGBM (Weighted)`:
+     - **ROC-AUC:** `0.8118` (`95% CI: [0.7896, 0.8314]`)
+     - **PR-AUC:** `0.5984` (`95% CI: [0.5602, 0.6359]`)
+     - **Recall @ Safety (`0.47`):** `0.6529` (`95% CI: [0.6133, 0.6942]`)
+     - **Precision @ Safety (`0.47`):** `0.4973` (`95% CI: [0.4691, 0.5282]`)
+     - **F1 @ Max-F1 (`0.53`):** `0.5719` (`95% CI: [0.5406, 0.6046]`)
+   - Exported `models/calibration_bundle.pkl`, `data/calibration_bootstrap_ci.csv`, and `data/age_mitigation_comparison.csv`.
+
+2. **Full-Quartile Age-Stratified Fairness Mitigation:**
+   - Resolved the demographic sensitivity gaps uncovered in Week 7 by calibrating group-specific clinical safety cutoffs for the two under-detected age strata while keeping already-compliant middle quartiles (`Q2`, `Q3`) at `0.47`:
+     - **`Q1 (Youngest, Age ≤ 55)`:** Cutoff `0.40` lifts Recall from **`58.18%` → `65.45%` (`+7.27%`)** at `14.76%` FPR.
+     - **`Q4 (Eldest, Age ≥ 75)`:** Cutoff `0.39` lifts Recall from **`52.22%` → `66.67%` (`+14.44%`)** at `26.40%` FPR.
+   - Reduced **Age Cohort Recall Disparity from `18.92%` down to `5.69%`**, bringing all 4 age quartiles above the `65%` clinical safety floor.
+   - Documented clinical rationale for retaining uniform cutoffs on `Fluid Overload Tier` (physiological acuity factor rather than a protected demographic trait; preserves `70.20%` sensitivity on High Fluid Overload while preventing nurse alarm fatigue in Low Fluid Gain sessions).
+
+3. **Visual Diagnostic Notebook (`notebooks/fairness_audit.ipynb`):**
+   - Built a 4-cell diagnostic notebook matching the project's compute/visualization separation pattern, rendering ordered subgroup parity plots, counterfactual rescue equity charts, the 10-bin reliability diagram, and before-vs.-after age mitigation comparisons (`visualizations/fairness_subgroup_recall_prauc.png`, `visualizations/fairness_counterfactual_rescue.png`, `visualizations/calibration_and_age_mitigation.png`).
+
+4. **CDSS v4 Production Dashboard (`app_v4.py` synced to `app.py`):**
+   - **Sidebar Policy Control:** Added live **Age-Stratified Safety Policy** toggle (`Q1: 0.40`, `Q2–Q3: 0.47`, `Q4: 0.39`).
+   - **Tab 1 (Live Bedside Intake):** Added an interactive **2D Machine Operating Risk Contour Map** (Dialysate Temp vs. Blood Flow Rate across 121 live grid evaluations), a **Simulated 4-Hour Intradialytic Systolic BP Trajectory** comparing baseline vs. AI-stabilized curves, and `on_click` callback state management for applying live AI prescriptions cleanly.
+   - **Tab 2 (Batch Ward Screening):** Added one-click **Shift-Wide AI Prescriptions** for all flagged patients plus an expandable per-patient **Live TreeSHAP Drill-Down**.
+   - **Tab 4 (Cohort Analytics, Calibration & Fairness):** Added an **Interactive Clinical Threshold Trade-Off Simulator** (`0.30–0.70`), live **Reliability Curve & Bootstrap 95% CI table**, and a dynamic parity table synchronized with the sidebar equity toggle.
+
+5. **Expanded Guardrails & GitHub Actions CI (`.github/workflows/ci.yml`):**
+   - Expanded `tests/test_clinical_pipeline.py` from 8 to **10 automated `pytest` guardrails** (adding Brier/ECE + bootstrap CI bracket verification and full-quartile `>= 65%` age mitigation checks). All **10/10 tests pass** (`3.01s`).
+   - Added `.github/workflows/ci.yml` to automatically run `pytest -v` on every push and pull request to `main` and `Ahsanul`.
