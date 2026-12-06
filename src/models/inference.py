@@ -1,5 +1,6 @@
+import json
 from pathlib import Path
-from typing import List, Union
+from typing import Dict, List, Optional, Union
 import joblib
 import pandas as pd
 from pydantic import BaseModel, Field, model_validator
@@ -42,12 +43,18 @@ class PredictionResponse(BaseModel):
     risk_tier: str
     clinical_threshold: float
     model_name: str
+    ood_warnings: List[str] = Field(default_factory=list)
+    is_ood: bool = False
 
 
 class InferenceEngine:
     """Production inference wrapper around champion_inference_pipeline.joblib."""
 
-    def __init__(self, artifact_path: Union[str, Path] = "models/champion_inference_pipeline.joblib"):
+    def __init__(
+        self,
+        artifact_path: Union[str, Path] = "models/champion_inference_pipeline.joblib",
+        ood_bounds_path: Optional[Union[str, Path]] = None,
+    ):
         artifact_path = Path(artifact_path)
         if not artifact_path.exists():
             raise FileNotFoundError(f"Model artifact not found at: {artifact_path}")
@@ -59,6 +66,12 @@ class InferenceEngine:
         self.expected_features: List[str] = list(artifact["expected_features"])
         self.model_name: str = artifact["model_name"]
 
+        bounds_file = Path(ood_bounds_path) if ood_bounds_path else artifact_path.parent / "ood_bounds.json"
+        self.ood_bounds: Dict[str, dict] = {}
+        if bounds_file.exists():
+            with open(bounds_file, "r", encoding="utf-8") as f:
+                self.ood_bounds = json.load(f).get("bounds", {})
+
     def _classify_tier(self, prob: float) -> str:
         if prob >= self.max_f1_threshold:
             return "High Risk"
@@ -66,17 +79,44 @@ class InferenceEngine:
             return "Moderate Risk (Clinical Safety Alert)"
         return "Low Risk"
 
+    def _check_ood(self, row: dict) -> List[str]:
+        warnings: List[str] = []
+        for feat, meta in self.ood_bounds.items():
+            if feat not in row:
+                continue
+            val = float(row[feat])
+            lo = float(meta["low"])
+            hi = float(meta["high"])
+            label = meta.get("label", feat.replace("_", " "))
+            unit = meta.get("unit", "")
+            unit_str = f" {unit}" if unit else ""
+
+            if val < lo:
+                warnings.append(
+                    f"{label} ({val:.1f}{unit_str}) is below the 1st training percentile ({lo:.1f}–{hi:.1f}{unit_str})"
+                )
+            elif val > hi:
+                warnings.append(
+                    f"{label} ({val:.1f}{unit_str}) exceeds the 99th training percentile ({lo:.1f}–{hi:.1f}{unit_str})"
+                )
+        return warnings
+
     def predict_single(self, session: Union[PatientSessionInput, dict]) -> PredictionResponse:
         validated = session if isinstance(session, PatientSessionInput) else PatientSessionInput(**session)
-        df = pd.DataFrame([validated.model_dump()])[self.expected_features]
+        row_dict = validated.model_dump()
+        df = pd.DataFrame([row_dict])[self.expected_features]
 
         prob = float(self.pipeline.predict_proba(df)[0, 1])
+        ood_warnings = self._check_ood(row_dict)
+
         return PredictionResponse(
             crash_probability=round(prob, 4),
             hypotension_alert=prob >= self.clinical_threshold,
             risk_tier=self._classify_tier(prob),
             clinical_threshold=self.clinical_threshold,
             model_name=self.model_name,
+            ood_warnings=ood_warnings,
+            is_ood=bool(ood_warnings),
         )
 
     def predict_batch(self, sessions: List[Union[PatientSessionInput, dict]]) -> List[PredictionResponse]:
@@ -84,16 +124,22 @@ class InferenceEngine:
             s if isinstance(s, PatientSessionInput) else PatientSessionInput(**s)
             for s in sessions
         ]
-        df = pd.DataFrame([s.model_dump() for s in validated])[self.expected_features]
+        rows = [s.model_dump() for s in validated]
+        df = pd.DataFrame(rows)[self.expected_features]
         probs = self.pipeline.predict_proba(df)[:, 1]
 
-        return [
-            PredictionResponse(
-                crash_probability=round(float(p), 4),
-                hypotension_alert=float(p) >= self.clinical_threshold,
-                risk_tier=self._classify_tier(float(p)),
-                clinical_threshold=self.clinical_threshold,
-                model_name=self.model_name,
+        results: List[PredictionResponse] = []
+        for row_dict, p in zip(rows, probs):
+            ood_warnings = self._check_ood(row_dict)
+            results.append(
+                PredictionResponse(
+                    crash_probability=round(float(p), 4),
+                    hypotension_alert=float(p) >= self.clinical_threshold,
+                    risk_tier=self._classify_tier(float(p)),
+                    clinical_threshold=self.clinical_threshold,
+                    model_name=self.model_name,
+                    ood_warnings=ood_warnings,
+                    is_ood=bool(ood_warnings),
+                )
             )
-            for p in probs
-        ]
+        return results
