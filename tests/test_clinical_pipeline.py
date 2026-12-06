@@ -274,3 +274,34 @@ def test_ood_warnings_flag_both_tails_without_blocking_inference():
     assert batch_preds[0].is_ood is False
     assert batch_preds[1].is_ood is True
     assert batch_preds[1].ood_warnings == single_pred.ood_warnings
+
+def test_dca_positive_net_benefit_at_clinical_cutoffs():
+    """LightGBM must beat Treat All and Treat None at both 0.47 and 0.53."""
+    import joblib
+
+    bundle = joblib.load("models/utility_audit_bundle.pkl")
+    dca_df = bundle["dca_df"]
+
+    for cutoff in (0.47, 0.53):
+        row = dca_df.loc[dca_df["Threshold"] == cutoff].iloc[0]
+        assert row["Net_Benefit_Model"] > row["Net_Benefit_Treat_None"], (
+            f"Model net benefit at {cutoff} did not beat Treat None"
+        )
+        assert row["Net_Benefit_Model"] > row["Net_Benefit_Treat_All"], (
+            f"Model net benefit at {cutoff} did not beat Treat All"
+        )
+
+
+def test_oof_and_smooth_age_policies_meet_safety_floor():
+    """Leak-free OOF quartiles and Smooth OOF Age Curve must hit >= 65% recall across all 4 cohorts."""
+    import joblib
+
+    bundle = joblib.load("models/utility_audit_bundle.pkl")
+    fairness_df = bundle["oof_fairness_df"]
+
+    for policy in ("3. Leak-Free OOF Quartiles", "4. Smooth OOF Age Curve"):
+        sub = fairness_df[fairness_df["Policy"] == policy]
+        assert len(sub) == 4, f"Expected 4 age cohorts for {policy}, found {len(sub)}"
+        assert (sub["Holdout_Recall_Pct"] >= 65.0).all(), (
+            f"{policy} failed 65% floor: {sub[['Age_Cohort', 'Holdout_Recall_Pct']].to_dict('records')}"
+        )
