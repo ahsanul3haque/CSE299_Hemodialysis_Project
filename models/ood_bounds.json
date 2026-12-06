@@ -1,0 +1,97 @@
+{
+  "source": "data\\dataset_10.csv (via ClinicalDataCleaner + Pydantic sensor filter)",
+  "lower_quantile": 0.01,
+  "upper_quantile": 0.99,
+  "bounds": {
+    "Age": {
+      "low": 25.0,
+      "high": 87.0,
+      "label": "Age",
+      "unit": "yrs"
+    },
+    "Dry_Weight": {
+      "low": 40.5,
+      "high": 107.5,
+      "label": "Dry Weight",
+      "unit": "kg"
+    },
+    "Pre_Weight": {
+      "low": 41.8,
+      "high": 110.2,
+      "label": "Pre-Weight",
+      "unit": "kg"
+    },
+    "Weight_Gain": {
+      "low": -1.0,
+      "high": 4.76,
+      "label": "Weight Gain",
+      "unit": "kg"
+    },
+    "Dialysate_Temperature": {
+      "low": 35.0,
+      "high": 36.5,
+      "label": "Dialysate Temp",
+      "unit": "\u00b0C"
+    },
+    "Blood_Flow": {
+      "low": 210.0,
+      "high": 500.0,
+      "label": "Blood Flow (Qb)",
+      "unit": "mL/min"
+    },
+    "Dialysate_Flow": {
+      "low": 298.35,
+      "high": 820.0,
+      "label": "Dialysate Flow",
+      "unit": "mL/min"
+    },
+    "Dialysate_Conductivity": {
+      "low": 13.5,
+      "high": 14.9,
+      "label": "Conductivity",
+      "unit": "mS/cm"
+    },
+    "Arterial_Pressure": {
+      "low": -280.0,
+      "high": -70.0,
+      "label": "Arterial Pressure",
+      "unit": "mmHg"
+    },
+    "Venous_Pressure": {
+      "low": 70.0,
+      "high": 280.0,
+      "label": "Venous Pressure",
+      "unit": "mmHg"
+    },
+    "Transmembrane_Pressure": {
+      "low": 30.0,
+      "high": 215.0,
+      "label": "TMP",
+      "unit": "mmHg"
+    },
+    "Systolic_BP": {
+      "low": 69.0,
+      "high": 205.0,
+      "label": "Systolic BP",
+      "unit": "mmHg"
+    },
+    "Diastolic_BP": {
+      "low": 29.0,
+      "high": 120.0,
+      "label": "Diastolic BP",
+      "unit": "mmHg"
+    },
+    "Pulse": {
+      "low": 44.0,
+      "high": 114.92,
+      "label": "Pulse",
+      "unit": "bpm"
+    },
+    "Patient_Temperature": {
+      "low": 35.6,
+      "high": 37.3,
+      "label": "Body Temp",
+      "unit": "\u00b0C"
+    }
+  }
+}

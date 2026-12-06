@@ -201,3 +201,107 @@ def test_age_stratified_mitigation_meets_safety_floor(loaded_artifacts):
         f"Not all age quartiles met 65% floor: {comp_df[['Age_Cohort', 'Mitigated_Recall_Pct']].to_dict('records')}"
     )
     assert cal_b["age_recall_disparity_after"] < cal_b["age_recall_disparity_before"]
+
+
+def _typical_in_distribution_session() -> dict:
+    return {
+        "Sex": 1,
+        "Age": 65.0,
+        "Dialyzer": 5.0,
+        "Dialysate_Bath": 1.0,
+        "Dry_Weight": 70.0,
+        "Pre_Weight": 72.0,
+        "Weight_Gain": 2.0,
+        "Dialysate_Temperature": 35.5,
+        "Blood_Flow": 350.0,
+        "Dialysate_Flow": 500.0,
+        "Dialysate_Conductivity": 14.0,
+        "Arterial_Pressure": -160.0,
+        "Venous_Pressure": 150.0,
+        "Transmembrane_Pressure": 100.0,
+        "Systolic_BP": 135.0,
+        "Diastolic_BP": 75.0,
+        "Pulse": 72.0,
+        "Patient_Temperature": 36.5,
+    }
+
+
+def test_ood_bounds_loaded_and_free_of_sensor_zeros():
+    """InferenceEngine must load all 15 OOD intervals with physiological lower bounds."""
+    from src.models.inference import InferenceEngine
+
+    engine = InferenceEngine()
+    assert len(engine.ood_bounds) == 15, f"Expected 15 OOD bounds, found {len(engine.ood_bounds)}"
+    for feat, meta in engine.ood_bounds.items():
+        assert meta["low"] < meta["high"], f"Invalid OOD interval for {feat}: {meta}"
+
+    assert engine.ood_bounds["Dialysate_Flow"]["low"] >= 100.0
+    assert engine.ood_bounds["Patient_Temperature"]["low"] >= 34.0
+
+
+def test_ood_warnings_silent_for_in_distribution_patient():
+    """A routine patient inside the 1st-99th training envelope must not trigger OOD warnings."""
+    from src.models.inference import InferenceEngine
+
+    engine = InferenceEngine()
+    pred = engine.predict_single(_typical_in_distribution_session())
+
+    assert 0.0 <= pred.crash_probability <= 1.0
+    assert pred.is_ood is False
+    assert pred.ood_warnings == []
+
+
+def test_ood_warnings_flag_both_tails_without_blocking_inference():
+    """Extreme but physiologically valid vitals must trigger non-blocking OOD cautions in single and batch calls."""
+    from src.models.inference import InferenceEngine
+
+    engine = InferenceEngine()
+    normal = _typical_in_distribution_session()
+    extreme = {
+        **normal,
+        "Systolic_BP": 180.0,
+        "Diastolic_BP": 125.0,       # Above 99th pct (120.0 mmHg)
+        "Patient_Temperature": 35.0, # Below 1st pct (35.6 °C)
+    }
+
+    single_pred = engine.predict_single(extreme)
+    assert 0.0 <= single_pred.crash_probability <= 1.0
+    assert single_pred.is_ood is True
+    assert any("Diastolic BP" in w and "exceeds the 99th" in w for w in single_pred.ood_warnings)
+    assert any("Body Temp" in w and "below the 1st" in w for w in single_pred.ood_warnings)
+
+    batch_preds = engine.predict_batch([normal, extreme])
+    assert batch_preds[0].is_ood is False
+    assert batch_preds[1].is_ood is True
+    assert batch_preds[1].ood_warnings == single_pred.ood_warnings
+
+def test_dca_positive_net_benefit_at_clinical_cutoffs():
+    """LightGBM must beat Treat All and Treat None at both 0.47 and 0.53."""
+    import joblib
+
+    bundle = joblib.load("models/utility_audit_bundle.pkl")
+    dca_df = bundle["dca_df"]
+
+    for cutoff in (0.47, 0.53):
+        row = dca_df.loc[dca_df["Threshold"] == cutoff].iloc[0]
+        assert row["Net_Benefit_Model"] > row["Net_Benefit_Treat_None"], (
+            f"Model net benefit at {cutoff} did not beat Treat None"
+        )
+        assert row["Net_Benefit_Model"] > row["Net_Benefit_Treat_All"], (
+            f"Model net benefit at {cutoff} did not beat Treat All"
+        )
+
+
+def test_oof_and_smooth_age_policies_meet_safety_floor():
+    """Leak-free OOF quartiles and Smooth OOF Age Curve must hit >= 65% recall across all 4 cohorts."""
+    import joblib
+
+    bundle = joblib.load("models/utility_audit_bundle.pkl")
+    fairness_df = bundle["oof_fairness_df"]
+
+    for policy in ("3. Leak-Free OOF Quartiles", "4. Smooth OOF Age Curve"):
+        sub = fairness_df[fairness_df["Policy"] == policy]
+        assert len(sub) == 4, f"Expected 4 age cohorts for {policy}, found {len(sub)}"
+        assert (sub["Holdout_Recall_Pct"] >= 65.0).all(), (
+            f"{policy} failed 65% floor: {sub[['Age_Cohort', 'Holdout_Recall_Pct']].to_dict('records')}"
+        )
