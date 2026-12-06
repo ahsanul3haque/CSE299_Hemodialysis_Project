@@ -15,6 +15,7 @@ import pandas as pd
 import plotly.graph_objects as go
 import shap
 import streamlit as st
+from pathlib import Path
 from pydantic import ValidationError
 from sklearn.metrics import confusion_matrix, recall_score, precision_score, f1_score
 
@@ -557,6 +558,107 @@ def build_before_after_plotly(orig_p: float, sim_p: float, cutoff: float) -> go.
     )
     return fig
 
+def render_clinical_utility_and_fairness_tab(
+    bundle_path: Path = Path("models/utility_audit_bundle.pkl"),
+    dca_img_path: Path = Path("reports/decision_curve_analysis.png"),
+    fatigue_csv_path: Path = Path("reports/ward_alert_fatigue.csv"),
+    fairness_csv_path: Path = Path("reports/oof_fairness_audit.csv"),
+) -> None:
+    """Renders Decision Curve Analysis, Ward Alert-Fatigue, and Leak-Free OOF Fairness."""
+    st.subheader("Clinical Utility & Out-of-Fold (OOF) Fairness Audit")
+    st.caption(
+        "Evaluates net clinical benefit across decision thresholds, nurse alert workload per 100 sessions, "
+        "and leak-free 5-fold OOF age-stratified / smooth-age thresholds on untouched holdout patients."
+    )
+
+    fatigue_df = None
+    fairness_df = None
+    meta = {}
+
+    if bundle_path.exists():
+        bundle = joblib.load(bundle_path)
+        fatigue_df = bundle.get("fatigue_df")
+        fairness_df = bundle.get("oof_fairness_df")
+        meta = bundle.get("oof_meta", {})
+
+    if fatigue_df is None and fatigue_csv_path.exists():
+        fatigue_df = pd.read_csv(fatigue_csv_path)
+    if fairness_df is None and fairness_csv_path.exists():
+        fairness_df = pd.read_csv(fairness_csv_path)
+
+    # --- Section A: Decision Curve Analysis ---
+    st.markdown("### 1. Decision Curve Analysis (Net Clinical Benefit)")
+    if dca_img_path.exists():
+        st.image(
+            str(dca_img_path),
+            caption="Net Clinical Benefit vs. Treat All and Treat None across decision thresholds",
+            use_container_width=True,
+        )
+    else:
+        st.info("Run `python src/clinical_utility_and_fairness_audit.py` to generate `reports/decision_curve_analysis.png`.")
+
+    st.divider()
+
+    # --- Section B: Ward Alert-Fatigue (Per 100 Sessions) ---
+    st.markdown("### 2. Ward Alert-Fatigue Workload (Per 100 Dialysis Sessions)")
+    if fatigue_df is not None and not fatigue_df.empty:
+        row_47 = fatigue_df.loc[fatigue_df["Threshold"] == 0.47]
+        row_53 = fatigue_df.loc[fatigue_df["Threshold"] == 0.53]
+
+        c1, c2, c3 = st.columns(3)
+        if not row_47.empty:
+            r47 = row_47.iloc[0]
+            c1.metric(
+                "Alarms / 100 Sessions (@ 0.47)",
+                f"{r47['Alarms_Per_100']:.1f}",
+                delta=f"{r47['False_Alarms_Per_100']:.1f} false alarms | NNE {r47['NNE_Alarms_Per_Crash']:.2f}",
+                delta_color="off",
+            )
+        if not row_53.empty:
+            r53 = row_53.iloc[0]
+            c2.metric(
+                "Alarms / 100 Sessions (@ 0.53)",
+                f"{r53['Alarms_Per_100']:.1f}",
+                delta=f"{r53['False_Alarms_Per_100']:.1f} false alarms | NNE {r53['NNE_Alarms_Per_Crash']:.2f}",
+                delta_color="off",
+            )
+        if not row_47.empty and not row_53.empty:
+            saved_false = float(row_47.iloc[0]["False_Alarms_Per_100"]) - float(row_53.iloc[0]["False_Alarms_Per_100"])
+            extra_missed = float(row_53.iloc[0]["Missed_Crashes_Per_100"]) - float(row_47.iloc[0]["Missed_Crashes_Per_100"])
+            c3.metric(
+                "0.47 → 0.53 Trade-Off / 100",
+                f"-{saved_false:.1f} false alarms",
+                delta=f"+{extra_missed:.1f} missed crashes",
+                delta_color="inverse",
+            )
+
+        st.dataframe(fatigue_df, use_container_width=True, hide_index=True)
+    else:
+        st.info("No alert-fatigue table found yet. Run `python src/clinical_utility_and_fairness_audit.py` first.")
+
+    st.divider()
+
+    # --- Section C: Leak-Free OOF Fairness & Smooth Age Curve ---
+    st.markdown("### 3. Out-of-Fold (OOF) Fairness Leakage Audit & Smooth Age Curve")
+    if meta:
+        st.markdown(
+            f"- **Training Age Quartile Cutoffs:** `{meta.get('train_quartile_cutoffs_yrs')}` yrs\n"
+            f"- **Leaky Test-Tuned Thresholds:** `{meta.get('leaky_thresholds')}`\n"
+            f"- **Leak-Free 5-Fold OOF Thresholds:** `{meta.get('oof_thresholds')}`"
+        )
+
+    if fairness_df is not None and not fairness_df.empty:
+        policy_filter = st.multiselect(
+            "Filter fairness policies to display:",
+            options=fairness_df["Policy"].unique().tolist(),
+            default=fairness_df["Policy"].unique().tolist(),
+            key="oof_fairness_policy_filter",
+        )
+        filtered_df = fairness_df[fairness_df["Policy"].isin(policy_filter)] if policy_filter else fairness_df
+        st.dataframe(filtered_df, use_container_width=True, hide_index=True)
+    else:
+        st.info("No OOF fairness audit table found yet. Run `python src/clinical_utility_and_fairness_audit.py` first.")
+
 
 def build_bedside_handoff_report(
     patient_data: dict,
@@ -865,12 +967,15 @@ st.markdown(
     unsafe_allow_html=True,
 )
 
-tab_live, tab_batch, tab_cf, tab_analytics = st.tabs([
+tab_live, tab_batch, tab_cf, tab_analytics, tab_utility = st.tabs([
     "🏥 Live Bedside Intake",
     "📋 Batch Ward Screening",
     "🤖 Holdout Counterfactual Simulator",
     "📊 Cohort Analytics, Calibration & Fairness",
+    "🎯Clinical Utility & OOF Fairness"
 ])
+with tab_utility:
+    render_clinical_utility_and_fairness_tab()
 
 
 # ==============================================================================
