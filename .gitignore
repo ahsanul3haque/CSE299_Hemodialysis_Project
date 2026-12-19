@@ -1,11 +1,5 @@
-<<<<<<< HEAD
-data/ 
-__pycache__/
-*.pyc
-
 data/
-=======
-data/ 
->>>>>>> main
 __pycache__/
 *.pyc
+.DS_Store
+.pytest_cache/
