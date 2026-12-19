@@ -1,10 +1,10 @@
 # ==============================================================================
-# APPLICATION: app_v5.py (CDSS v5 — 2-Column Bedside Monitor, OOD Guardrails,
+# APPLICATION: app_v6.py (CDSS v5 — 2-Column Bedside Monitor, OOD Guardrails,
 #              Full-Quartile Age Equity, 2D Risk Contours, 4-Hr BP Trajectory,
 #              DCA/OOF Fairness & Monotonicity Audit)
 # PROJECT: Intradialytic Hypotension (IDH) Clinical Decision Support System
 # LAUNCH COMMAND:
-#   streamlit run app_v5.py
+#   streamlit run app_v6.py
 # ==============================================================================
 
 import os
