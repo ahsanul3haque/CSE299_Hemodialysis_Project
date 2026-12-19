@@ -1,6 +1,6 @@
 # Proactive Risk Assessment and Counterfactual Recommendation for Hemodialysis Patients
 
-[![Clinical Pipeline CI](https://github.com/ahsanul3haque/CSE299_Hemodialysis_Project/actions/workflows/ci.yml/badge.svg)](https://github.com/ahsanul3haque/CSE299_Hemodialysis_Project/actions/workflows/ci.yml)
+**Live Demo:** [https://hemodialysis.streamlit.app/](https://hemodialysis.streamlit.app/)
 
 **Course:** CSE299 — Junior Design Project (Section 11)  
 **Faculty Initial:** MUO  
