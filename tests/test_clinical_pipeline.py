@@ -417,3 +417,67 @@ def test_bedside_pdf_order_sheet_generation():
     )
     assert stable_pdf.startswith(
         b"%PDF-") and stable_pdf.rstrip().endswith(b"%%EOF")
+
+
+def test_monotonicity_bundle_contains_live_monotone_estimator():
+    from pathlib import Path
+    import joblib
+    import numpy as np
+
+    bundle = joblib.load(Path("models/monotonicity_benchmark_bundle.pkl"))
+    for key in ("champion_model", "monotone_model", "X_test_eng_sample"):
+        assert key in bundle, f"Missing '{key}' in monotonicity_benchmark_bundle.pkl"
+
+    X_eng = bundle["X_test_eng_sample"].iloc[:10]
+    p_champ = bundle["champion_model"].predict_proba(X_eng)[:, 1]
+    p_mono = bundle["monotone_model"].predict_proba(X_eng)[:, 1]
+
+    assert len(p_champ) == len(X_eng) and len(p_mono) == len(X_eng)
+    assert np.all((p_champ >= 0.0) & (p_champ <= 1.0))
+    assert np.all((p_mono >= 0.0) & (p_mono <= 1.0))
+
+
+def test_ward_triage_pdf_generation_with_ood_and_rx():
+    import pandas as pd
+    from src.pdf_report import build_ward_triage_pdf
+
+    results_df = pd.DataFrame([
+        {
+            "Crash_Probability": 0.72, "Applied_Cutoff": 0.37, "Hypotension_Alert": True,
+            "Risk_Tier": "High Risk", "OOD_Flags": 1, "OOD_Warnings": "Age: 86.0 > 84.0",
+            "Sex": 2, "Age": 86.0, "Systolic_BP": 197.0, "Diastolic_BP": 112.0,
+            "Weight_Gain": 1.4, "Blood_Flow": 450.0, "Dialysate_Temperature": 35.5,
+            "Transmembrane_Pressure": 180.0,
+        },
+        {
+            "Crash_Probability": 0.15, "Applied_Cutoff": 0.47, "Hypotension_Alert": False,
+            "Risk_Tier": "Low Risk", "OOD_Flags": 0, "OOD_Warnings": "None",
+            "Sex": 1, "Age": 69.0, "Systolic_BP": 93.0, "Diastolic_BP": 40.0,
+            "Weight_Gain": 1.4, "Blood_Flow": 450.0, "Dialysate_Temperature": 35.5,
+            "Transmembrane_Pressure": 135.0,
+        },
+    ])
+    shift_rx_df = pd.DataFrame([
+        {
+            "Ward_Rank": "#1", "Age": 86, "Applied_Cutoff": "37.00%",
+            "Baseline_Risk": "72.0%", "Projected_Risk": "42.5%", "Status": "Rescued",
+            "Recommended_Bedside_Order": "Dialysate Temp: 35.5 -> 35.0 °C",
+        }
+    ])
+    ood_summary_df = pd.DataFrame([
+        {
+            "Drifting_Vital": "Age", "Patients_Flagged": 1,
+            "Shift_Drift_Rate": "50.0%", "Sample_Warning": "Age: 86.0 > 84.0",
+        }
+    ])
+
+    ward_pdf = build_ward_triage_pdf(
+        results_df=results_df,
+        policy_label="Leak-Free OOF Quartiles",
+        shift_rx_df=shift_rx_df,
+        ood_summary_df=ood_summary_df,
+    )
+    assert isinstance(ward_pdf, bytes)
+    assert ward_pdf.startswith(b"%PDF-")
+    assert ward_pdf.rstrip().endswith(b"%%EOF")
+    assert len(ward_pdf) > 1500
