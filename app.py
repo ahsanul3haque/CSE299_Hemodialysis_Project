@@ -23,7 +23,7 @@ from pydantic import ValidationError
 from sklearn.metrics import confusion_matrix, f1_score, precision_score, recall_score
 
 from src.models.inference import InferenceEngine
-from src.pdf_report import build_bedside_handoff_pdf
+from src.pdf_report import build_bedside_handoff_pdf, build_ward_triage_pdf
 
 warnings.filterwarnings("ignore")
 
@@ -1168,8 +1168,11 @@ def render_clinical_utility_and_fairness_tab(u_bundle: dict, ctx: dict) -> None:
                     st.markdown(f"**{label}**")
                     st.dataframe(df_item, width="stretch", hide_index=True)
 
+    mono_bundle_data = joblib.load(mono_bundle_path) if mono_bundle_path.exists() else {}
     monotone_model, monotone_src = load_monotone_estimator()
-    mono_fig, monotone_plotted = build_monotonicity_sweep_plotly(champion_model, X_test, monotone_model)
+    sweep_champ = mono_bundle_data.get("champion_model", champion_model)
+    sweep_X = mono_bundle_data.get("X_test_eng_sample", X_test)
+    mono_fig, monotone_plotted = build_monotonicity_sweep_plotly(sweep_champ, sweep_X, monotone_model)
     st.plotly_chart(mono_fig, width="stretch", config=PLOTLY_CFG, key="tab5_mono_plotly")
     if monotone_plotted:
         st.caption(f"Overlaying **Monotone-Constrained LightGBM** loaded from `{monotone_src}`.")
@@ -1249,6 +1252,7 @@ def build_ward_triage_report(results_df: pd.DataFrame, policy_label: str) -> str
     ts = datetime.now().strftime("%Y-%m-%d %H:%M")
     total = len(results_df)
     high_risk = results_df[results_df["Hypotension_Alert"] == True]
+    ood_flagged = int((results_df["OOD_Flags"] > 0).sum()) if "OOD_Flags" in results_df.columns else 0
 
     lines = [
         "============================================================",
@@ -1259,6 +1263,7 @@ def build_ward_triage_report(results_df: pd.DataFrame, policy_label: str) -> str
         f"Total Patients Screened : {total}",
         f"Alerted Patients        : {len(high_risk)}",
         f"Stable / Low Risk       : {total - len(high_risk)}",
+        f"OOD Flagged Patients    : {ood_flagged}",
         "",
         "PRIORITY ATTENTION LIST (SORTED BY CRASH PROBABILITY)",
         "------------------------------------------------------------",
@@ -1971,6 +1976,56 @@ with tab_live:
                     key="t1_contour_map",
                 )
 
+            # Live Shift Session History Log (Tab 1)
+            if "bedside_session_log" not in st.session_state:
+                st.session_state["bedside_session_log"] = []
+
+            log_c1, log_c2 = st.columns([2.2, 1.0])
+            with log_c1:
+                if st.button("➕ Log Current Patient to Shift History", width="stretch", key="btn_log_bedside"):
+                    rx_status = (
+                        f"Rx -> {rx['new_prob']:.1%}"
+                        if (rx and rx.get("changes"))
+                        else ("Alert Only" if effective_alert else "Stable")
+                    )
+                    st.session_state["bedside_session_log"].append({
+                        "Logged_At": datetime.now().strftime("%H:%M:%S"),
+                        "Age": int(age),
+                        "Sex": sex_str,
+                        "SBP_mmHg": int(systolic_bp),
+                        "IDWG_kg": round(float(weight_gain), 2),
+                        "Crash_Risk": f"{pred.crash_probability:.1%}",
+                        "Cutoff": f"{active_safety_t:.1%}",
+                        "Risk_Tier": effective_tier.split(" (")[0],
+                        "OOD_Flags": len(pred.ood_warnings),
+                        "Policy": policy_mode,
+                        "AI_Rx_Status": rx_status,
+                    })
+                    st.toast("Patient assessment added to Live Shift Session Log.")
+            with log_c2:
+                if st.button(
+                    "🗑️ Clear Log",
+                    width="stretch",
+                    key="btn_clear_bedside_log",
+                    disabled=(len(st.session_state["bedside_session_log"]) == 0),
+                ):
+                    st.session_state["bedside_session_log"] = []
+                    st.rerun()
+
+            logged_rows = st.session_state["bedside_session_log"]
+            if logged_rows:
+                with st.expander(f"🗒️ Live Shift Session Log ({len(logged_rows)} assessed)", expanded=True):
+                    log_df = pd.DataFrame(logged_rows)
+                    st.dataframe(log_df, hide_index=True, width="stretch")
+                    st.download_button(
+                        label="⬇️ Export Session History (.csv)",
+                        data=log_df.to_csv(index=False).encode("utf-8"),
+                        file_name=f"bedside_session_log_{datetime.now().strftime('%Y%m%d_%H%M')}.csv",
+                        mime="text/csv",
+                        width="stretch",
+                        key="btn_dl_session_log_csv",
+                    )
+
         except ValidationError as exc:
             st.error("⚠️ Clinical Input Validation Failed (Pydantic Guardrail):")
             for err in exc.errors():
@@ -2049,20 +2104,65 @@ with tab_batch:
                     for pr, ct in zip(probs, cutoffs)
                 ]
 
+                ood_lists = [list(getattr(p, "ood_warnings", []) or []) for p in preds]
+                ood_counts = [len(w) for w in ood_lists]
+                ood_texts = [" ; ".join(w) if w else "None" for w in ood_lists]
+
+                results_df.insert(0, "OOD_Warnings", ood_texts)
+                results_df.insert(0, "OOD_Flags", ood_counts)
                 results_df.insert(0, "Risk_Tier", tiers)
                 results_df.insert(0, "Hypotension_Alert", alerts)
                 results_df.insert(0, "Applied_Cutoff", cutoffs)
                 results_df.insert(0, "Crash_Probability", probs)
                 results_df = results_df.sort_values("Crash_Probability", ascending=False).reset_index(drop=True)
 
-                b1, b2, b3, b4 = st.columns(4)
-                b1.metric("Total Patients Screened", len(results_df))
+                ood_patient_count = int((results_df["OOD_Flags"] > 0).sum())
+
+                b1, b2, b3, b4, b5 = st.columns(5)
+                b1.metric("Total Screened", len(results_df))
                 b2.metric("High Risk", int((results_df["Risk_Tier"] == "High Risk").sum()))
                 safety_tag = "Uniform" if policy_mode == POLICY_UNIFORM else "OOF Policy"
                 b3.metric(f"Safety Alerts ({safety_tag})", int(results_df["Risk_Tier"].str.startswith("Moderate").sum()))
                 b4.metric("Low Risk", int((results_df["Risk_Tier"] == "Low Risk").sum()))
+                b5.metric("OOD Flagged", f"{ood_patient_count} / {len(results_df)}")
 
                 st.dataframe(results_df, width="stretch", height=255)
+
+                # Shift-Level Distribution-Shift (OOD) Audit
+                vital_drift_counts: dict[str, dict] = {}
+                for w_list in ood_lists:
+                    seen_in_pt = set()
+                    for w_msg in w_list:
+                        v_name = w_msg.split(":")[0].split("(")[0].strip() or "Vital"
+                        if v_name not in vital_drift_counts:
+                            vital_drift_counts[v_name] = {"count": 0, "sample": w_msg}
+                        if v_name not in seen_in_pt:
+                            vital_drift_counts[v_name]["count"] += 1
+                            seen_in_pt.add(v_name)
+
+                ood_summary_df = pd.DataFrame([
+                    {
+                        "Drifting_Vital": v,
+                        "Patients_Flagged": info["count"],
+                        "Shift_Drift_Rate": f"{(info['count'] / max(len(results_df), 1)) * 100.0:.1f}%",
+                        "Sample_Warning": info["sample"],
+                    }
+                    for v, info in sorted(vital_drift_counts.items(), key=lambda x: -x[1]["count"])
+                ])
+
+                if ood_patient_count > 0:
+                    drift_pct = ood_patient_count / max(len(results_df), 1) * 100.0
+                    st.warning(
+                        f"**Shift Distribution-Shift (OOD) Caution:** `{ood_patient_count} / {len(results_df)}` "
+                        f"screened patients (`{drift_pct:.1f}%`) have vitals outside the 1st–99th percentile training envelope."
+                    )
+                    with st.expander("🔍 View Shift-Level Drifting Vitals Breakdown", expanded=True):
+                        st.dataframe(ood_summary_df, hide_index=True, width="stretch")
+                else:
+                    st.success(
+                        f"**Shift Distribution-Shift (OOD) Check Passed:** `0 / {len(results_df)}` patients "
+                        "flagged outside the 1st–99th percentile historical training envelope."
+                    )
 
                 alerted_rows = results_df[results_df["Hypotension_Alert"] == True]
                 if not alerted_rows.empty:
@@ -2112,18 +2212,33 @@ with tab_batch:
                         key="ward_drilldown_shap",
                     )
 
-                exp_col1, exp_col2 = st.columns(2)
+                ward_pdf_bytes = build_ward_triage_pdf(
+                    results_df=results_df,
+                    policy_label=policy_mode,
+                    shift_rx_df=st.session_state.get("ward_shift_rx_df"),
+                    ood_summary_df=ood_summary_df,
+                )
+                exp_col1, exp_col2, exp_col3 = st.columns(3)
                 with exp_col1:
+                    st.download_button(
+                        label="🖨️ Shift Order Sheet (.pdf)",
+                        data=ward_pdf_bytes,
+                        file_name=f"ward_triage_order_sheet_{datetime.now().strftime('%Y%m%d_%H%M')}.pdf",
+                        mime="application/pdf",
+                        width="stretch",
+                        key="btn_download_ward_pdf",
+                    )
+                with exp_col2:
                     triage_report = build_ward_triage_report(results_df, policy_mode)
                     st.download_button(
-                        label="📋 Download Shift Triage Report (.txt)",
+                        label="📋 Shift Triage Report (.txt)",
                         data=triage_report,
                         file_name=f"ward_triage_report_{datetime.now().strftime('%Y%m%d_%H%M')}.txt",
                         mime="text/plain",
                         width="stretch",
                         key="btn_download_ward_txt",
                     )
-                with exp_col2:
+                with exp_col3:
                     st.download_button(
                         label="⬇️ Export Triage Results CSV",
                         data=results_df.to_csv(index=False).encode("utf-8"),
