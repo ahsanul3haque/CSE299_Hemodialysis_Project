@@ -1,36 +1,118 @@
 # Proactive Risk Assessment and Counterfactual Recommendation for Hemodialysis Patients
-**Course:** CSE299: Junior Design Project
 
-**Section:** 11
+[![Clinical Pipeline CI](https://github.com/ahsanul3haque/CSE299_Hemodialysis_Project/actions/workflows/ci.yml/badge.svg)](https://github.com/ahsanul3haque/CSE299_Hemodialysis_Project/actions/workflows/ci.yml)
 
-**Faculty Initial:** MUO
+**Course:** CSE299 — Junior Design Project (Section 11)  
+**Faculty Initial:** MUO  
+**Team Members:** Ahsanul Haque (ID: `2411830642`) | Syed Amin Hossain (ID: `2414265042`)
 
-**Team Members:** Ahsanul Haque (ID: 2411830642) | Syed Amin Hossain (ID: 2414265042)
+---
 
-## Project Overview
-Intradialytic Hypotension (IDH) is a severe complication during hemodialysis where a patient's blood pressure drops rapidly, leading to nausea, vomiting, severe muscle cramping, organ ischemia, and loss of consciousness. Currently, clinical responses to IDH are reactive - nurses intervene only after the alarms trigger and the patient is already crashing. 
+## Overview
 
-This project aims to transition hemodialysis care from reactive to proactive. By engineering a machine learning pipeline trained on 98,015 historical hemodialysis sessions, we are building an early-warning AI designed to predict an IDH event before clinical symptoms occur, allowing nurses to adjust machine settings and prevent patient suffering.
+Intradialytic Hypotension (IDH) is a frequent, high-risk complication during hemodialysis where rapid drops in blood pressure can cause cramping, nausea, organ ischemia, and loss of consciousness. Standard clinical workflows react after alarms sound; this **Clinical Decision Support System (CDSS)** forecasts Hour-0 IDH risk before symptoms develop, explains individual predictions with live TreeSHAP, enforces physiological and out-of-distribution (OOD) safety guardrails, and prescribes minimal, constrained dialysis-machine adjustments to move high-risk sessions back below the safety threshold.
 
-## Core Objectives
-* **Proactive Prediction:** Identify hidden physiological patterns that precede a severe blood pressure crash.
-* **Clinical Validity:** Utilize a rigorously defined, multi-factor medical threshold (incorporating SBP drops, MAP decreases, and absolute nadir limits) rather than arbitrary statistical proxies.
-* **Robust Data Engineering:** Successfully preprocess and balance a heavily skewed (67:33) real-world Spanish medical dataset.
+---
 
-## Week 1: Data Architecture & Clinical Ground Truth
+## End-to-End Architecture
 
-### The Dataset Architecture
-We are utilizing a peer-reviewed, open-access dataset from Mendeley Data. The repository contains clinical information extracted from 98,015 hemodialysis sessions corresponding to 758 patients. The data tracks 22 clinical parameters (measured 5 times per session), alongside the patient's gender and age. The data is divided into 11 subsets that successively include an increasing number of valid parameters, ranging from 2 up to 24 parameters. Our custom ingestion pipeline validates the schema of these subsets and confirms a moderate 67:33 class imbalance for our target variable.
+```text
+Hour-0 Raw Patient Vitals & Machine Settings (18 features)
+   │
+   ├─► Pydantic Schema & Physiological Bounds Validation + 1st–99th pct OOD Caution Checks
+   ├─► Feature Engineering Pipeline (Pulse Pressure, MAP, RWG, Shock Index, Interactions)
+   ├─► Tuned Weighted LightGBM Champion (models/champion_inference_pipeline.joblib)
+   │      ├─► Leak-Free 5-Fold OOF Age-Stratified Cutoffs (Q1: 0.31 | Q2: 0.47 | Q3: 0.39 | Q4: 0.37)
+   │      └─► High-Risk Escalation Cutoff (≥ 0.53)
+   ├─► Live TreeSHAP Local & Cohort Explainability
+   ├─► 1→2→3 Lever Constrained Counterfactual Prescription Engine (6 machine dials)
+   ├─► Audits: Calibration & Bootstrap CIs • DCA • Alert-Fatigue • Monotonicity Benchmark
+   └─► Production Streamlit CDSS (app.py) + Printable PDF Order Sheet (src/pdf_report.py)
+```
 
-### Clinical Ground Truth Definition
-To establish a medically sound target variable without relying on arbitrary assumptions, we defer to the clinical definition of Intradialytic Hypotension (IDH). The target categorical response column `D_Hipotension` is defined based on standard clinical guidelines, where an adverse event is flagged if the patient experiences:
-1. A drop in systolic blood pressure (SBP) >= 20 mmHg, OR
-2. A decrease in Mean Arterial Pressure (MAP) by 10 mmHg associated with clinical symptoms, OR
-3. An absolute nadir SBP < 90 mmHg requiring medical intervention.
+---
 
-By utilizing this pre-labeled dataset, our early-warning system is trained on verified, real-world clinical interventions.
+## Key Validation Results (2,728 Unseen Holdout Sessions)
 
-### References & Data Sources
-* **Dataset:** Gomez-Pulido, Juan A. (2021), "Dialysis database: sessions with valid data of clinical parameters", Mendeley Data, V1. 
-  * **Link:** [https://data.mendeley.com/datasets/7kmtsmsgfw/1](https://data.mendeley.com/datasets/7kmtsmsgfw/1)
-* **Clinical Methodology:** Mendoza-Pitti, L., et al. (2022). "Machine-Learning Model to Predict the Intradialytic Hypotension Based on Clinical-Analytical Data."
+| Metric | Point Estimate | 95% Stratified Bootstrap CI (1,000 iters) | Notes |
+| :--- | :---: | :---: | :--- |
+| **ROC-AUC** | `0.8118` | `[0.7896, 0.8314]` | Std Err `0.0107` |
+| **PR-AUC** | `0.5984` | `[0.5602, 0.6359]` | Std Err `0.0188` |
+| **Recall @ Safety (`0.47`)** | `0.6529` | `[0.6133, 0.6942]` | Clears 65% clinical floor |
+| **Precision @ Safety (`0.47`)** | `0.4973` | `[0.4691, 0.5282]` | Std Err `0.0147` |
+| **F1 @ Max-F1 (`0.53`)** | `0.5719` | `[0.5406, 0.6046]` | `9.8` false alarms / 100 sessions |
+| **Brier Score** | `0.1417` | — | Beats `0.1623` prevalence baseline |
+| **10-Bin ECE** | `0.1333` | — | Reflects safety-first class weighting |
+| **Counterfactual Rescue Rate** | `53.7%` | — | Across flagged holdout sessions |
+
+### Leak-Free 5-Fold OOF Age-Stratified Equity Audit
+
+Training quartile boundaries (`59 / 70 / 79` yrs) and thresholds were tuned strictly inside 5-fold training CV with no holdout leakage:
+
+| Age Quartile | Uniform (`0.47`) Recall | Leak-Free OOF Cutoff | OOF Holdout Recall |
+| :--- | :---: | :---: | :---: |
+| **Q1 (≤59 yrs)** | `55.08%` | `0.31` | **`70.34%`** |
+| **Q2 (60–70 yrs)** | `73.58%` | `0.47` | **`73.58%`** |
+| **Q3 (71–79 yrs)** | `70.32%` | `0.39` | **`74.84%`** |
+| **Q4 (>79 yrs)** | `52.22%` | `0.37` | **`68.89%`** |
+
+*Age-cohort recall disparity drops from **`21.35%` to `5.95%`**, with all four quartiles exceeding the `65%` clinical safety floor.*
+
+---
+
+## Dashboard Capabilities (`app.py`)
+
+* **Tab 1 — Live Bedside Intake:** 2-column bedside monitor in raw clinical units, non-blocking OOD extreme-vital warnings, unified 3-way threshold policy selector (Uniform / Leak-Free OOF Quartiles / Smooth OOF Age Curve), step-by-step AI prescription checklist, Live TreeSHAP, simulated 4-hour KDOQI BP trajectory, 2D risk contour map (Temp vs. Blood Flow), and printable **PDF Order Sheet** + `.txt` handoff exports.
+* **Tab 2 — Batch Ward Screening:** Morning-shift CSV upload or built-in 6-patient ward demo, vectorized risk sorting, shift-wide AI intervention orders, per-patient SHAP drill-down, and `.txt` / `.csv` shift triage exports.
+* **Tab 3 — Holdout Counterfactual Simulator:** Archetype presets and holdout session search with 6 interactive dialysis-machine levers and live baseline-vs-simulated risk comparison.
+* **Tab 4 — Cohort Analytics, Calibration & Fairness:** Interactive threshold trade-off simulator (`0.30–0.70`), subgroup equity audit dynamically synced with the sidebar policy, 10-bin reliability curve, bootstrap CI table, global SHAP drivers, and lever leaderboard.
+* **Tab 5 — Clinical Utility, OOF Fairness & Monotonicity:** Interactive Decision Curve Analysis (DCA), ward alert-fatigue workload per 100 sessions, leak-free vs. leaky OOF fairness comparison, and monotonicity stress-test tables/curves.
+
+---
+
+## Quickstart
+
+### 1. Local Setup (Streamlit)
+```bash
+pip install -r requirements.txt
+streamlit run app.py
+```
+
+### 2. Automated Clinical Guardrail Tests (`pytest`)
+```bash
+pytest -v
+```
+Runs **17 automated checks** verifying Pydantic bounds, inference consistency and latency, counterfactual immutability and operating limits, SHAP additivity, calibration and bootstrap bounds, age-equity mitigation, OOD tail warnings, DCA net benefit, leak-free OOF policies, monotonicity benchmark integrity, and PDF order-sheet generation.
+
+---
+
+## Repository Layout
+
+```text
+├── app.py                        # Final unified 5-tab Streamlit CDSS
+├── src/
+│   ├── models/inference.py       # InferenceEngine + Pydantic + OOD checks
+│   ├── pdf_report.py             # Printable PDF bedside order-sheet generator
+│   ├── build_ood_bounds.py       # 1st–99th percentile training envelope builder
+│   ├── calibration_audit.py      # Brier, ECE, bootstrap CIs & age mitigation
+│   ├── clinical_utility_and_fairness_audit.py  # DCA, alert-fatigue & OOF fairness
+│   ├── monotonicity_benchmark.py # Champion vs. monotone LightGBM stress test
+│   └── ...                       # Ingestion, FE, tuning, SHAP & counterfactuals
+├── models/                       # Serialized pipeline & audit bundles (.joblib/.pkl/.json)
+├── reports/                      # Saved DCA & monotonicity comparison figures
+├── tests/test_clinical_pipeline.py  # 17 automated clinical guardrail tests
+├── archive/prototypes/           # Historical UI iterations (app_v1.py – app_v7.py)
+├── docs/                         # Technical reports, data dictionary & weekly updates
+├── .streamlit/config.toml        # Clinical blue UI theme
+├── .github/workflows/ci.yml      # GitHub Actions CI (main, Ahsanul, Amin)
+└── requirements.txt              # Python dependencies
+```
+
+---
+
+## Dataset & References
+
+* **Dataset:** Gomez-Pulido, Juan A. (2021), *"Dialysis database: sessions with valid data of clinical parameters"*, Mendeley Data, V1 — 98,015 sessions across 758 patients (`D_Hipotension`: SBP drop ≥ 20 mmHg, MAP decrease ≥ 10 mmHg with symptoms, or nadir SBP < 90 mmHg requiring intervention). [https://data.mendeley.com/datasets/7kmtsmsgfw/1](https://data.mendeley.com/datasets/7kmtsmsgfw/1)
+* **Clinical Methodology:** Mendoza-Pitti, L., et al. (2022). *"Machine-Learning Model to Predict the Intradialytic Hypotension Based on Clinical-Analytical Data."*
+
+> **Disclaimer:** This system is an academic clinical decision-support prototype intended solely for research and educational demonstration. All clinical decisions require review and confirmation by a qualified attending nephrologist.

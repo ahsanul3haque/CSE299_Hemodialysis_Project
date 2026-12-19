@@ -160,3 +160,26 @@ In Week 7, we unified Track A's end-to-end production `InferenceEngine` (`models
 5. **Expanded Guardrails & GitHub Actions CI (`.github/workflows/ci.yml`):**
    - Expanded `tests/test_clinical_pipeline.py` from 8 to **10 automated `pytest` guardrails** (adding Brier/ECE + bootstrap CI bracket verification and full-quartile `>= 65%` age mitigation checks). All **10/10 tests pass** (`3.01s`).
    - Added `.github/workflows/ci.yml` to automatically run `pytest -v` on every push and pull request to `main` and `Ahsanul`.
+
+## Week 9 Update (Dec 12 – Dec 20, 2026) — Final Consolidation, PDF Order Sheets, Guardrails (17/17) & Documentation
+
+### Final Objectives Completed
+1. **Production App Unification (`app.py`) & UI QA:**
+   - Promoted the latest 5-tab clinical workspace (`app_v7.py`) to the authoritative root **`app.py`**, unifying the 2-column bedside monitor, non-blocking OOD extreme-vital cautions, leak-free 5-fold OOF age-stratified policies (`Q1: 0.31 | Q2: 0.47 | Q3: 0.39 | Q4: 0.37`), 4-hour KDOQI BP trajectory, 2D operating risk contour, shift-wide batch Rx, DCA, alert-fatigue, and monotonicity audits.
+   - Standardized release labels, fixed Tab 4's bare `st.success`/`st.warning` ternary expression (preventing Streamlit Magic from dumping `DeltaGenerator` docstrings), replaced Tab 5's raw Python threshold dicts with structured summary cards, and connected Tab 5 Section 4 directly to `models/monotonicity_benchmark_bundle.pkl` and `reports/monotonicity_response_curves.png`.
+   - Added `.streamlit/config.toml` (`primaryColor = "#2563EB"`) for a cohesive clinical blue palette across all tabs and multiselect filters.
+
+2. **Hospital-Grade Printable PDF Order Sheet (`src/pdf_report.py`):**
+   - Built `build_bedside_handoff_pdf()` using `fpdf2` with Latin-1 character sanitization, color-coded risk summary banner, pre-dialysis vitals and machine settings grid, OOD safety status, live TreeSHAP driver table, AI bedside prescription, and attending nephrologist sign-off block.
+   - Added one-click **`Order Sheet (.pdf)`** download alongside the existing `.txt` handoff summary in Tab 1.
+
+3. **Expanded Automated Safety Suite (`tests/test_clinical_pipeline.py`):**
+   - Expanded `pytest` guardrails from 15 to **17 automated checks**, adding `test_monotonicity_benchmark_bundle_integrity` and `test_bedside_pdf_order_sheet_generation`.
+
+4. **Repository Hygiene & Merge-Conflict Cleanup:**
+   - Resolved merge-conflict markers in `.gitignore`.
+   - Archived legacy UI prototypes (`app_v1.py`–`app_v7.py`) into `archive/prototypes/`, moved `new_table.md` into `docs/`, and removed the duplicate root `best_pipeline_lightgbm.pkl` (retaining `models/best_pipeline_lightgbm.pkl`).
+
+5. **Dependency Packaging & Master Documentation:**
+   - Added `fpdf2>=2.7.9` to `requirements.txt` for cloud and CI reproducibility.
+   - Replaced the Week 1 `README.md` with the complete final project overview, architecture diagram, bootstrap CI and OOF fairness tables, quickstart commands (local Streamlit and `pytest`), and repository layout.
