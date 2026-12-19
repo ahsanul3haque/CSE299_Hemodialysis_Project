@@ -161,25 +161,22 @@ In Week 7, we unified Track A's end-to-end production `InferenceEngine` (`models
    - Expanded `tests/test_clinical_pipeline.py` from 8 to **10 automated `pytest` guardrails** (adding Brier/ECE + bootstrap CI bracket verification and full-quartile `>= 65%` age mitigation checks). All **10/10 tests pass** (`3.01s`).
    - Added `.github/workflows/ci.yml` to automatically run `pytest -v` on every push and pull request to `main` and `Ahsanul`.
 
-## Week 9 Update (Dec 12 – Dec 20, 2026) — Final Consolidation, PDF Order Sheets, Guardrails (17/17) & Documentation
+## Week 9 Update (Dec 12 – Dec 20, 2026) — Clinical Guardrails, Utility/Monotonicity Audits, Ward & Bedside PDFs, 19/19 CI Tests & Live Deployment Readiness
 
 ### Final Objectives Completed
-1. **Production App Unification (`app.py`) & UI QA:**
-   - Promoted the latest 5-tab clinical workspace (`app_v7.py`) to the authoritative root **`app.py`**, unifying the 2-column bedside monitor, non-blocking OOD extreme-vital cautions, leak-free 5-fold OOF age-stratified policies (`Q1: 0.31 | Q2: 0.47 | Q3: 0.39 | Q4: 0.37`), 4-hour KDOQI BP trajectory, 2D operating risk contour, shift-wide batch Rx, DCA, alert-fatigue, and monotonicity audits.
-   - Standardized release labels, fixed Tab 4's bare `st.success`/`st.warning` ternary expression (preventing Streamlit Magic from dumping `DeltaGenerator` docstrings), replaced Tab 5's raw Python threshold dicts with structured summary cards, and connected Tab 5 Section 4 directly to `models/monotonicity_benchmark_bundle.pkl` and `reports/monotonicity_response_curves.png`.
-   - Added `.streamlit/config.toml` (`primaryColor = "#2563EB"`) for a cohesive clinical blue palette across all tabs and multiselect filters.
+1. **End-to-End Clinical Safety, Utility & Fairness Consolidation (`app.py`):**
+   - Unified all 5 clinical workspace tabs into the authoritative root **`app.py`**, integrating non-blocking 1st–99th percentile OOD extreme-vital guardrails (`build_ood_bounds.py`), Decision Curve Analysis & ward alert-fatigue metrics (`clinical_utility_and_fairness_audit.py`), leak-free 5-fold OOF age-stratified threshold policies (`Q1: 0.31 | Q2: 0.47 | Q3: 0.39 | Q4: 0.37`, cutting age disparity from `21.35%` to `5.95%`), and the 2-column bedside monitor.
+   - Resolved UI bugs across Tabs 4 and 5 (eliminating Streamlit Magic's `DeltaGenerator` dump on bare ternaries, replacing raw Python dicts with structured summary cards, and applying a clinical blue palette via `.streamlit/config.toml`).
 
-2. **Hospital-Grade Printable PDF Order Sheet (`src/pdf_report.py`):**
-   - Built `build_bedside_handoff_pdf()` using `fpdf2` with Latin-1 character sanitization, color-coded risk summary banner, pre-dialysis vitals and machine settings grid, OOD safety status, live TreeSHAP driver table, AI bedside prescription, and attending nephrologist sign-off block.
-   - Added one-click **`Order Sheet (.pdf)`** download alongside the existing `.txt` handoff summary in Tab 1.
+2. **Bedside & Ward PDF Order Sheets + Live Shift Session Log (`src/pdf_report.py`, `app.py`):**
+   - Built printable A4 portrait **Bedside Clinical Order Sheets** (`build_bedside_handoff_pdf`) with color-coded risk banners, vitals/machine snapshot, OOD status, TreeSHAP drivers, AI Rx, and nephrologist sign-off block.
+   - Added a Tab 1 **Live Shift Session Log** allowing clinicians to record assessed sessions during a shift and export the session table as CSV.
+   - Upgraded Tab 2 with an automated **Shift-Level OOD Distribution-Shift Audit** (tracking drifting vitals across an entire uploaded shift) and a landscape A4 **Ward Shift Triage & Intervention Order Sheet PDF** (`build_ward_triage_pdf`).
 
-3. **Expanded Automated Safety Suite (`tests/test_clinical_pipeline.py`):**
-   - Expanded `pytest` guardrails from 15 to **17 automated checks**, adding `test_monotonicity_benchmark_bundle_integrity` and `test_bedside_pdf_order_sheet_generation`.
+3. **Live Champion vs. Monotone-Constrained LightGBM Benchmark Overlay (`src/monotonicity_benchmark.py`):**
+   - Persisted the fitted unconstrained champion, monotone-constrained shadow estimator, and engineered holdout sample inside `models/monotonicity_benchmark_bundle.pkl` (`727 KB`), demonstrating a `97.94% → 0.00%` drop in classifier-space monotonicity violations at nearly unchanged Holdout AUROC (`0.8118 → 0.8083`).
+   - Wired Tab 5 Section 4 to render live interactive Champion vs. Monotone Plotly partial dependence overlays directly from the bundle.
 
-4. **Repository Hygiene & Merge-Conflict Cleanup:**
-   - Resolved merge-conflict markers in `.gitignore`.
-   - Archived legacy UI prototypes (`app_v1.py`–`app_v7.py`) into `archive/prototypes/`, moved `new_table.md` into `docs/`, and removed the duplicate root `best_pipeline_lightgbm.pkl` (retaining `models/best_pipeline_lightgbm.pkl`).
-
-5. **Dependency Packaging & Master Documentation:**
-   - Added `fpdf2>=2.7.9` to `requirements.txt` for cloud and CI reproducibility.
-   - Replaced the Week 1 `README.md` with the complete final project overview, architecture diagram, bootstrap CI and OOF fairness tables, quickstart commands (local Streamlit and `pytest`), and repository layout.
+4. **Expanded Automated Guardrails (`19/19` `pytest` Checks) & Repository Hygiene:**
+   - Expanded `tests/test_clinical_pipeline.py` to **19 automated safety tests** covering OOD bounds, DCA net benefit, leak-free OOF policies, monotonicity bundle & live estimator integrity, and both bedside & ward PDF order-sheet generation.
+   - Cleaned `.gitignore` merge markers, archived legacy prototypes (`app_v1.py`–`app_v7.py`) into `archive/prototypes/`, moved `new_table.md` into `docs/`, removed the duplicate root `best_pipeline_lightgbm.pkl`, added `fpdf2>=2.7.9` to `requirements.txt`, and finalized the root `README.md`.

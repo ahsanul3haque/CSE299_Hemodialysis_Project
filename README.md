@@ -27,7 +27,7 @@ Hour-0 Raw Patient Vitals & Machine Settings (18 features)
    ├─► Live TreeSHAP Local & Cohort Explainability
    ├─► 1→2→3 Lever Constrained Counterfactual Prescription Engine (6 machine dials)
    ├─► Audits: Calibration & Bootstrap CIs • DCA • Alert-Fatigue • Monotonicity Benchmark
-   └─► Production Streamlit CDSS (app.py) + Printable PDF Order Sheet (src/pdf_report.py)
+   └─► Production Streamlit CDSS (app.py) + Printable Bedside & Ward PDF Order Sheets
 ```
 
 ---
@@ -44,6 +44,7 @@ Hour-0 Raw Patient Vitals & Machine Settings (18 features)
 | **Brier Score** | `0.1417` | — | Beats `0.1623` prevalence baseline |
 | **10-Bin ECE** | `0.1333` | — | Reflects safety-first class weighting |
 | **Counterfactual Rescue Rate** | `53.7%` | — | Across flagged holdout sessions |
+| **Monotone Shadow Model** | `0.8083` AUROC | — | Cuts classifier-space violations `97.94% → 0.00%` |
 
 ### Leak-Free 5-Fold OOF Age-Stratified Equity Audit
 
@@ -62,11 +63,11 @@ Training quartile boundaries (`59 / 70 / 79` yrs) and thresholds were tuned stri
 
 ## Dashboard Capabilities (`app.py`)
 
-* **Tab 1 — Live Bedside Intake:** 2-column bedside monitor in raw clinical units, non-blocking OOD extreme-vital warnings, unified 3-way threshold policy selector (Uniform / Leak-Free OOF Quartiles / Smooth OOF Age Curve), step-by-step AI prescription checklist, Live TreeSHAP, simulated 4-hour KDOQI BP trajectory, 2D risk contour map (Temp vs. Blood Flow), and printable **PDF Order Sheet** + `.txt` handoff exports.
-* **Tab 2 — Batch Ward Screening:** Morning-shift CSV upload or built-in 6-patient ward demo, vectorized risk sorting, shift-wide AI intervention orders, per-patient SHAP drill-down, and `.txt` / `.csv` shift triage exports.
+* **Tab 1 — Live Bedside Intake:** 2-column bedside monitor in raw clinical units, non-blocking OOD extreme-vital warnings, unified 3-way threshold policy selector (Uniform / Leak-Free OOF Quartiles / Smooth OOF Age Curve), step-by-step AI prescription checklist, Live TreeSHAP, simulated 4-hour KDOQI BP trajectory, 2D risk contour map (Temp vs. Blood Flow), printable **PDF Order Sheet** + `.txt` handoff exports, and a live **Shift Session Log** with CSV export.
+* **Tab 2 — Batch Ward Screening:** Morning-shift CSV upload or built-in 6-patient ward demo, vectorized risk sorting, shift-level **OOD Distribution-Shift Audit**, shift-wide AI intervention orders, per-patient SHAP drill-down, and printable **Shift Order Sheet (.pdf)** + `.txt` / `.csv` triage exports.
 * **Tab 3 — Holdout Counterfactual Simulator:** Archetype presets and holdout session search with 6 interactive dialysis-machine levers and live baseline-vs-simulated risk comparison.
 * **Tab 4 — Cohort Analytics, Calibration & Fairness:** Interactive threshold trade-off simulator (`0.30–0.70`), subgroup equity audit dynamically synced with the sidebar policy, 10-bin reliability curve, bootstrap CI table, global SHAP drivers, and lever leaderboard.
-* **Tab 5 — Clinical Utility, OOF Fairness & Monotonicity:** Interactive Decision Curve Analysis (DCA), ward alert-fatigue workload per 100 sessions, leak-free vs. leaky OOF fairness comparison, and monotonicity stress-test tables/curves.
+* **Tab 5 — Clinical Utility, OOF Fairness & Monotonicity:** Interactive Decision Curve Analysis (DCA), ward alert-fatigue workload per 100 sessions, leak-free vs. leaky OOF fairness comparison, and live interactive **Champion vs. Monotone-Constrained LightGBM** partial dependence overlays.
 
 ---
 
@@ -82,7 +83,7 @@ streamlit run app.py
 ```bash
 pytest -v
 ```
-Runs **17 automated checks** verifying Pydantic bounds, inference consistency and latency, counterfactual immutability and operating limits, SHAP additivity, calibration and bootstrap bounds, age-equity mitigation, OOD tail warnings, DCA net benefit, leak-free OOF policies, monotonicity benchmark integrity, and PDF order-sheet generation.
+Runs **19 automated checks** verifying Pydantic bounds, inference consistency and latency, counterfactual immutability and operating limits, SHAP additivity, calibration and bootstrap bounds, age-equity mitigation, OOD tail warnings, DCA net benefit, leak-free OOF policies, monotonicity benchmark integrity, live monotone estimator inference, and both bedside & ward PDF order-sheet generators.
 
 ---
 
@@ -92,15 +93,15 @@ Runs **17 automated checks** verifying Pydantic bounds, inference consistency an
 ├── app.py                        # Final unified 5-tab Streamlit CDSS
 ├── src/
 │   ├── models/inference.py       # InferenceEngine + Pydantic + OOD checks
-│   ├── pdf_report.py             # Printable PDF bedside order-sheet generator
+│   ├── pdf_report.py             # Bedside & Ward Shift PDF order-sheet generators
 │   ├── build_ood_bounds.py       # 1st–99th percentile training envelope builder
 │   ├── calibration_audit.py      # Brier, ECE, bootstrap CIs & age mitigation
 │   ├── clinical_utility_and_fairness_audit.py  # DCA, alert-fatigue & OOF fairness
 │   ├── monotonicity_benchmark.py # Champion vs. monotone LightGBM stress test
 │   └── ...                       # Ingestion, FE, tuning, SHAP & counterfactuals
 ├── models/                       # Serialized pipeline & audit bundles (.joblib/.pkl/.json)
-├── reports/                      # Saved DCA & monotonicity comparison figures
-├── tests/test_clinical_pipeline.py  # 17 automated clinical guardrail tests
+├── reports/                      # Saved DCA & monotonicity comparison figures/tables
+├── tests/test_clinical_pipeline.py  # 19 automated clinical guardrail tests
 ├── archive/prototypes/           # Historical UI iterations (app_v1.py – app_v7.py)
 ├── docs/                         # Technical reports, data dictionary & weekly updates
 ├── .streamlit/config.toml        # Clinical blue UI theme
